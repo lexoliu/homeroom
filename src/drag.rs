@@ -6,6 +6,9 @@
 //! explicit byte length, progress tracking, and cancellation support.
 
 use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -200,6 +203,198 @@ impl DragTransferRegistry {
     }
 }
 
+/// Errors raised while staging dragged files on local storage.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DragStagingError {
+    /// Drag transfer state machine rejected the operation.
+    #[error(transparent)]
+    Drag(#[from] DragError),
+    /// Filesystem I/O failed while creating, writing, or finalizing a staged file.
+    #[error("drag staging I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug)]
+struct ActiveStagedFile {
+    part_path: PathBuf,
+    final_path: PathBuf,
+    file: File,
+}
+
+/// Safe local staging directory backing incoming cross-device drag-and-drop
+/// file transfers.
+///
+/// Incoming transfers stream into exclusive `.part-<id>` temporary files and
+/// atomically rename to a collision-free sanitized leaf filename only once the
+/// declared byte count completes. Cancelled or dropped incomplete transfers
+/// remove their temporary `.part` files automatically.
+#[derive(Debug)]
+pub struct DragStagingStore {
+    staging_dir: PathBuf,
+    registry: DragTransferRegistry,
+    active_files: HashMap<u64, ActiveStagedFile>,
+}
+
+impl DragStagingStore {
+    /// Opens or creates `staging_dir` for staging dragged files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DragStagingError::Io`] if `staging_dir` cannot be created.
+    pub fn new(staging_dir: PathBuf) -> Result<Self, DragStagingError> {
+        fs::create_dir_all(&staging_dir)?;
+        Ok(Self {
+            staging_dir,
+            registry: DragTransferRegistry::new(),
+            active_files: HashMap::new(),
+        })
+    }
+
+    /// Root staging directory path.
+    #[must_use]
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    /// Looks up live transfer metadata.
+    #[must_use]
+    pub fn get(&self, transfer_id: u64) -> Option<&DragTransfer> {
+        self.registry.get(transfer_id)
+    }
+
+    /// Starts staging a new incoming dragged file, returning `Some(final_path)`
+    /// immediately if `total_bytes == 0`, or `None` while chunks are pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DragStagingError`] on duplicate transfer ID or filesystem failure.
+    pub fn begin_incoming(
+        &mut self,
+        transfer_id: u64,
+        direction: DragDirection,
+        raw_file_name: &str,
+        uti: String,
+        total_bytes: u64,
+    ) -> Result<Option<PathBuf>, DragStagingError> {
+        let safe_name = self
+            .registry
+            .start(transfer_id, direction, raw_file_name, uti, total_bytes)?
+            .safe_file_name
+            .clone();
+        let final_path = self.pick_unique_final_path(&safe_name);
+        let part_path = self.staging_dir.join(format!(".part-{transfer_id}"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)?;
+        if total_bytes == 0 {
+            drop(file);
+            fs::rename(&part_path, &final_path)?;
+            return Ok(Some(final_path));
+        }
+        self.active_files.insert(
+            transfer_id,
+            ActiveStagedFile {
+                part_path,
+                final_path,
+                file,
+            },
+        );
+        Ok(None)
+    }
+
+    /// Appends one chunk of bytes to an active staged transfer, returning
+    /// `Ok(Some(final_path))` when the final byte arrives and atomic rename succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DragStagingError`] on unknown/overflowing transfer or I/O error.
+    pub fn write_chunk(
+        &mut self,
+        transfer_id: u64,
+        chunk: &[u8],
+    ) -> Result<Option<PathBuf>, DragStagingError> {
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        let status = self.registry.record_chunk(transfer_id, chunk_len)?.clone();
+        let Some(active) = self.active_files.get_mut(&transfer_id) else {
+            return Err(DragError::NotActive(transfer_id).into());
+        };
+        active.file.write_all(chunk)?;
+        if matches!(status, TransferStatus::Completed { .. }) {
+            let mut completed = self
+                .active_files
+                .remove(&transfer_id)
+                .ok_or(DragError::NotActive(transfer_id))?;
+            completed.file.flush()?;
+            drop(completed.file);
+            fs::rename(&completed.part_path, &completed.final_path)?;
+            return Ok(Some(completed.final_path));
+        }
+        Ok(None)
+    }
+
+    /// Cancels an active transfer and deletes its partial `.part` file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DragStagingError`] if `transfer_id` is unknown.
+    pub fn cancel(
+        &mut self,
+        transfer_id: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), DragStagingError> {
+        self.registry.cancel(transfer_id, reason)?;
+        if let Some(active) = self.active_files.remove(&transfer_id) {
+            drop(active.file);
+            let _ = fs::remove_file(&active.part_path);
+        }
+        Ok(())
+    }
+
+    fn pick_unique_final_path(&self, safe_name: &str) -> PathBuf {
+        let initial = self.staging_dir.join(safe_name);
+        if !self.is_path_claimed(&initial) {
+            return initial;
+        }
+        let path = Path::new(safe_name);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("dropped-file");
+        let ext = path.extension().and_then(|e| e.to_str());
+        for idx in 2u32.. {
+            let candidate_name = match ext {
+                Some(ext) if !ext.is_empty() => format!("{stem} ({idx}).{ext}"),
+                _ => format!("{stem} ({idx})"),
+            };
+            let candidate = self.staging_dir.join(candidate_name);
+            if !self.is_path_claimed(&candidate) {
+                return candidate;
+            }
+        }
+        initial
+    }
+
+    fn is_path_claimed(&self, candidate: &Path) -> bool {
+        candidate.exists()
+            || self
+                .active_files
+                .values()
+                .any(|active| active.final_path == candidate)
+    }
+}
+
+impl Drop for DragStagingStore {
+    fn drop(&mut self) {
+        for (_, active) in self.active_files.drain() {
+            drop(active.file);
+            let _ = fs::remove_file(&active.part_path);
+        }
+    }
+}
+
 /// Sanitizes an untrusted peer-supplied filename into a safe single path
 /// component suitable for creating inside a staging directory.
 ///
@@ -287,5 +482,66 @@ mod tests {
             reg.record_chunk(7, 1),
             Err(DragError::NotActive(7))
         ));
+    }
+
+    #[test]
+    fn staging_store_writes_dedups_cjk_names_and_cleans_cancelled_parts() {
+        let dir =
+            std::env::temp_dir().join(format!("homeroom-drag-staging-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = DragStagingStore::new(dir.clone()).unwrap();
+
+        // First CJK file completes atomically across two chunks.
+        assert!(
+            store
+                .begin_incoming(
+                    1,
+                    DragDirection::ClientToHost,
+                    "../docs/设计稿_仕様書_문서.txt",
+                    "public.utf8-plain-text".into(),
+                    11,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.write_chunk(1, b"hello ").unwrap().is_none());
+        let p1 = store
+            .write_chunk(1, b"world")
+            .unwrap()
+            .expect("completed path");
+        assert_eq!(p1.file_name().unwrap(), "设计稿_仕様書_문서.txt");
+        assert_eq!(fs::read(&p1).unwrap(), b"hello world");
+
+        // Second file with identical leaf name picks collision-free `(2)` suffix.
+        let p2 = store
+            .begin_incoming(
+                2,
+                DragDirection::ClientToHost,
+                "设计稿_仕様書_문서.txt",
+                "public.utf8-plain-text".into(),
+                0,
+            )
+            .unwrap()
+            .expect("zero-byte file completes immediately");
+        assert_eq!(p2.file_name().unwrap(), "设计稿_仕様書_문서 (2).txt");
+        assert_eq!(fs::read(&p2).unwrap(), b"");
+
+        // Cancelled transfer cleans up its `.part` file.
+        store
+            .begin_incoming(
+                3,
+                DragDirection::HostToClient,
+                "large.bin",
+                "public.data".into(),
+                100,
+            )
+            .unwrap();
+        store.write_chunk(3, b"partial").unwrap();
+        assert!(dir.join(".part-3").exists());
+        store.cancel(3, "user cancelled").unwrap();
+        assert!(!dir.join(".part-3").exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

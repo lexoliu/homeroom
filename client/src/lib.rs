@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+pub mod cursor;
 pub mod input;
 pub mod passkey;
 pub mod video;
