@@ -314,6 +314,8 @@ pub struct ReassembledFrame {
     pub is_ltr_ref: bool,
     /// Total original data shards reconstructed using Reed-Solomon parity.
     pub recovered_shards: u16,
+    /// Total original data shards across all FEC blocks in this frame.
+    pub total_data_shards: u32,
     /// Exact reassembled encoded bitstream bytes.
     pub payload: Vec<u8>,
 }
@@ -556,7 +558,10 @@ impl FrameReassembler {
         if frame_complete && let Some(finished) = self.in_flight.remove(&header.frame_id) {
             let mut full_payload = Vec::new();
             let mut total_recovered = 0u16;
+            let mut total_data_shards = 0u32;
             for block in finished.blocks.into_values() {
+                total_data_shards =
+                    total_data_shards.saturating_add(u32::try_from(block.data_shards).unwrap_or(0));
                 if let Some((bytes, recovered)) = block.completed {
                     full_payload.extend_from_slice(&bytes);
                     total_recovered = total_recovered.saturating_add(recovered);
@@ -583,6 +588,7 @@ impl FrameReassembler {
                 is_keyframe: finished.is_keyframe,
                 is_ltr_ref: finished.is_ltr_ref,
                 recovered_shards: total_recovered,
+                total_data_shards,
                 payload: full_payload,
             }));
         }

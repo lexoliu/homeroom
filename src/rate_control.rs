@@ -7,6 +7,7 @@
 
 use core::time::Duration;
 
+use crate::fec::ReassemblyEvent;
 use crate::protocol::FeedbackDatagram;
 
 /// Configuration knobs for [`DelayGradientController`].
@@ -245,6 +246,125 @@ impl MicroPacer {
     }
 }
 
+/// Client-side arrival-time and loss telemetry collector that produces
+/// [`FeedbackDatagram`] packets for the host's [`DelayGradientController`].
+///
+/// Emits feedback periodically at `report_interval_us`, immediately on the
+/// first completed frame (to seed the delay-gradient baseline), and
+/// immediately whenever a frame fails FEC recovery so the host can issue an
+/// LTR/IDR recovery frame without waiting for the next interval tick.
+#[derive(Debug, Clone)]
+pub struct FeedbackTracker {
+    report_interval_us: u32,
+    last_report_rx_us: Option<u32>,
+    latest_frame: Option<(u32, u32, u32)>,
+    window_expected_shards: u64,
+    window_lost_shards: u64,
+    window_recovered_shards: u16,
+    pending_unrecoverable_frame: u32,
+}
+
+impl FeedbackTracker {
+    /// Creates a tracker emitting periodic feedback every `report_interval`.
+    #[must_use]
+    pub fn new(report_interval: Duration) -> Self {
+        let interval_us = u32::try_from(report_interval.as_micros())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        Self {
+            report_interval_us: interval_us,
+            last_report_rx_us: None,
+            latest_frame: None,
+            window_expected_shards: 0,
+            window_lost_shards: 0,
+            window_recovered_shards: 0,
+            pending_unrecoverable_frame: 0,
+        }
+    }
+
+    /// Records one [`ReassemblyEvent`] observed at client monotonic timestamp
+    /// `client_rx_us`, returning a [`FeedbackDatagram`] when a report is due.
+    pub fn on_reassembly(
+        &mut self,
+        event: &ReassemblyEvent,
+        client_rx_us: u32,
+    ) -> Option<FeedbackDatagram> {
+        let mut urgent = false;
+        match event {
+            ReassemblyEvent::Frame(frame) => {
+                self.latest_frame = Some((frame.frame_id, frame.pts_us, client_rx_us));
+                let expected = u64::from(frame.total_data_shards.max(1));
+                let recovered = u64::from(frame.recovered_shards);
+                self.window_expected_shards = self.window_expected_shards.saturating_add(expected);
+                self.window_lost_shards = self.window_lost_shards.saturating_add(recovered);
+                self.window_recovered_shards = self
+                    .window_recovered_shards
+                    .saturating_add(frame.recovered_shards);
+                if self.last_report_rx_us.is_none() {
+                    urgent = true;
+                }
+            }
+            ReassemblyEvent::Unrecoverable { frame_id } => {
+                self.pending_unrecoverable_frame = *frame_id;
+                // Count at least one lost frame's worth of shards so loss_permille
+                // reflects severe loss even when no shards of that frame completed.
+                self.window_expected_shards = self.window_expected_shards.saturating_add(1);
+                self.window_lost_shards = self.window_lost_shards.saturating_add(1);
+                urgent = true;
+            }
+        }
+
+        let due = urgent
+            || self
+                .last_report_rx_us
+                .is_some_and(|prev| client_rx_us.wrapping_sub(prev) >= self.report_interval_us);
+        if due { self.emit(client_rx_us) } else { None }
+    }
+
+    /// Flushes pending telemetry if at least one frame or unrecoverable loss
+    /// was observed since the previous report.
+    pub fn flush(&mut self, client_rx_us: u32) -> Option<FeedbackDatagram> {
+        if self.window_expected_shards == 0 && self.pending_unrecoverable_frame == 0 {
+            return None;
+        }
+        self.emit(client_rx_us)
+    }
+
+    fn emit(&mut self, client_rx_us: u32) -> Option<FeedbackDatagram> {
+        let (echo_frame_id, host_tx_us, frame_rx_us) =
+            self.latest_frame
+                .unwrap_or((self.pending_unrecoverable_frame, 0, client_rx_us));
+        if echo_frame_id == 0 && self.pending_unrecoverable_frame == 0 {
+            return None;
+        }
+        let loss_permille = if self.window_expected_shards == 0 {
+            0
+        } else {
+            let scaled = self
+                .window_lost_shards
+                .saturating_mul(1000)
+                .checked_div(self.window_expected_shards)
+                .unwrap_or(0)
+                .min(1000);
+            u16::try_from(scaled).unwrap_or(1000)
+        };
+        let fb = FeedbackDatagram {
+            echo_frame_id,
+            host_tx_us,
+            client_rx_us: frame_rx_us,
+            fec_recovered_shards: self.window_recovered_shards,
+            unrecoverable_frame_id: self.pending_unrecoverable_frame,
+            loss_permille,
+        };
+        self.last_report_rx_us = Some(client_rx_us);
+        self.window_expected_shards = 0;
+        self.window_lost_shards = 0;
+        self.window_recovered_shards = 0;
+        self.pending_unrecoverable_frame = 0;
+        Some(fb)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +446,80 @@ mod tests {
         assert!(gap > Duration::ZERO);
         // 20 bursts -> 19 gaps <= 2 ms total.
         assert!(gap * 19 <= Duration::from_millis(2));
+    }
+
+    #[test]
+    fn feedback_tracker_closes_gcc_loop_on_clean_and_lossy_frames() {
+        use crate::fec::ReassembledFrame;
+
+        let mut tracker = FeedbackTracker::new(Duration::from_millis(50));
+        let mut ctrl = DelayGradientController::new(RateControlConfig::default());
+        let initial_bps = ctrl.target_bitrate_bps();
+
+        // First completed frame emits immediately to seed GCC baseline.
+        let fb1 = tracker
+            .on_reassembly(
+                &ReassemblyEvent::Frame(ReassembledFrame {
+                    codec_epoch: 1,
+                    frame_id: 1,
+                    pts_us: 100_000,
+                    is_keyframe: true,
+                    is_ltr_ref: true,
+                    recovered_shards: 0,
+                    total_data_shards: 20,
+                    payload: vec![1, 2, 3],
+                }),
+                105_000,
+            )
+            .expect("first frame seeds baseline");
+        let _ = ctrl.on_feedback(&fb1);
+
+        // Frame 2 arrives 16.6ms later (within 50ms interval): no feedback yet.
+        assert!(
+            tracker
+                .on_reassembly(
+                    &ReassemblyEvent::Frame(ReassembledFrame {
+                        codec_epoch: 1,
+                        frame_id: 2,
+                        pts_us: 116_667,
+                        is_keyframe: false,
+                        is_ltr_ref: false,
+                        recovered_shards: 0,
+                        total_data_shards: 20,
+                        payload: vec![4],
+                    }),
+                    121_667,
+                )
+                .is_none()
+        );
+
+        // Frame 5 arrives >50ms after fb1 with zero loss -> ramps bitrate up.
+        let fb2 = tracker
+            .on_reassembly(
+                &ReassemblyEvent::Frame(ReassembledFrame {
+                    codec_epoch: 1,
+                    frame_id: 5,
+                    pts_us: 166_667,
+                    is_keyframe: false,
+                    is_ltr_ref: false,
+                    recovered_shards: 0,
+                    total_data_shards: 20,
+                    payload: vec![5],
+                }),
+                171_667,
+            )
+            .expect("interval elapsed");
+        assert_eq!(fb2.loss_permille, 0);
+        let d_clean = ctrl.on_feedback(&fb2);
+        assert!(d_clean.target_bitrate_bps > initial_bps);
+
+        // Unrecoverable loss fires feedback immediately without waiting 50ms.
+        let fb_loss = tracker
+            .on_reassembly(&ReassemblyEvent::Unrecoverable { frame_id: 6 }, 180_000)
+            .expect("unrecoverable triggers urgent feedback");
+        assert_eq!(fb_loss.unrecoverable_frame_id, 6);
+        let d_loss = ctrl.on_feedback(&fb_loss);
+        assert!(d_loss.request_recovery_frame);
+        assert!(d_loss.target_bitrate_bps < d_clean.target_bitrate_bps);
     }
 }
