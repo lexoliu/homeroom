@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+pub mod passkey;
+
 use homeroom::HostName;
 use serde::{Deserialize, Serialize};
 use waterkit_fs::{FsError, WaterFs};

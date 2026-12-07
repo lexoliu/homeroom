@@ -13,8 +13,10 @@ use waterui::window::Window;
 
 pub mod credentials;
 pub mod input;
-mod tailscale;
+pub mod passkey;
+pub mod tailscale;
 
+use credentials::HostCredentialStore;
 use tailscale::TailnetSelf;
 
 /// What the window currently knows about this Mac's Tailscale presence.
@@ -88,13 +90,66 @@ fn status_view(status: &Binding<HostStatus>) -> impl View + use<> {
     })
 }
 
+fn passkey_summary() -> Str {
+    match HostCredentialStore::default_path().and_then(|p| HostCredentialStore::load(&p)) {
+        Ok(store) if store.credentials.is_empty() => Str::from("No Passkey registered yet."),
+        Ok(store) => Str::from(format!(
+            "{} Passkey(s) authorized for {}.",
+            store.credentials.len(),
+            passkey::DEFAULT_RP_ID
+        )),
+        Err(error) => {
+            tracing::error!(%error, "failed to load passkey credential store");
+            Str::from(format!("Could not read Passkey store: {error}"))
+        }
+    }
+}
+
+fn register_passkey(passkey_status: Binding<Str>, account_name: String) {
+    passkey_status.set(Str::from("Waiting for Touch ID / Passkey confirmation…"));
+    spawn_local(async move {
+        match passkey::register_default_passkey(passkey::DEFAULT_RP_ID, &account_name).await {
+            Ok((_cred, total)) => {
+                passkey_status.set(Str::from(format!(
+                    "Passkey registered ({total} authorized for {}).",
+                    passkey::DEFAULT_RP_ID
+                )));
+            }
+            Err(error) => {
+                tracing::error!(%error, "passkey registration failed");
+                passkey_status.set(Str::from(format!("Passkey registration failed: {error}")));
+            }
+        }
+    })
+    .detach();
+}
+
 #[preview]
 fn main() -> impl View {
     let status = binding(HostStatus::Checking);
+    let passkey_status = binding(passkey_summary());
+    let register_action = {
+        let passkey_status = passkey_status.clone();
+        let status = status.clone();
+        move || {
+            let account = match status.snapshot() {
+                HostStatus::Ready { dns_name, .. } => dns_name.as_str().to_owned(),
+                _ => "homeroom-host".to_owned(),
+            };
+            register_passkey(passkey_status.clone(), account);
+        }
+    };
     let view = vstack((
         text("Home Room").font_size(24),
         Divider,
         status_view(&status),
+        Divider,
+        hstack((
+            text("Passkey").bold(true),
+            spacer(),
+            button("Register Passkey").action(register_action),
+        )),
+        text(passkey_status),
         spacer(),
     ))
     .padding();
