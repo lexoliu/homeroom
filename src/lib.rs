@@ -10,6 +10,8 @@
 #![warn(missing_debug_implementations)]
 
 pub mod auth;
+pub mod clipboard;
+pub mod drag;
 pub mod fec;
 mod host_name;
 pub mod protocol;
