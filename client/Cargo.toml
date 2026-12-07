@@ -1,0 +1,18 @@
+[package]
+name = "homeroom-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+homeroom.workspace = true
+serde.workspace = true
+tracing.workspace = true
+waterkit-fs.workspace = true
+waterui = { workspace = true, features = ["text-field"] }

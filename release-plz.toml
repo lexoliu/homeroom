@@ -1,0 +1,27 @@
+# Home Room crates are applications (`publish = false`); release-plz manages
+# version bumps, changelogs, and release tags only.
+[workspace]
+pr_draft = false
+pr_labels = ["release"]
+publish = false
+release_always = true
+git_tag_enable = true
+changelog_update = true
+
+[[package]]
+name = "homeroom"
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+publish = false
+
+[[package]]
+name = "homeroom-host"
+git_tag_name = "host/v{{ version }}"
+git_release_name = "host/v{{ version }}"
+publish = false
+
+[[package]]
+name = "homeroom-client"
+git_tag_name = "client/v{{ version }}"
+git_release_name = "client/v{{ version }}"
+publish = false

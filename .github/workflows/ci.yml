@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      host: ${{ steps.filter.outputs.host }}
+      client: ${{ steps.filter.outputs.client }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'src/**'
+              - 'host/**'
+              - 'client/**'
+              - '.github/workflows/ci.yml'
+            host:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'src/**'
+              - 'host/**'
+              - '.github/workflows/ci.yml'
+            client:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'src/**'
+              - 'client/**'
+              - '.github/workflows/ci.yml'
+
+  rust-lint-test:
+    name: fmt / clippy / test
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Stow build cache
+        uses: water-rs/stow@main
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit and integration tests
+        run: cargo nextest run --workspace --no-tests=pass
+
+      - name: Doc tests
+        run: cargo test --doc --workspace
+
+  build-host:
+    name: Build host app (macOS)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.host == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Stow build cache
+        uses: water-rs/stow@main
+
+      - name: Install water CLI
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/water-rs/cli/releases/latest/download/waterui-cli-installer.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          water --version
+
+      - name: Package macOS host app
+        env:
+          WATERUI_DISABLE_SCCACHE: "1"
+        run: water package --platform macos --backend apple --debug --path host
+
+      - name: Upload host app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homeroom-host-macos
+          path: host/target/package/
+          retention-days: 90
+          if-no-files-found: error
+
+  build-client:
+    name: Build client app (iOS simulator)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.client == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - name: Stow build cache
+        uses: water-rs/stow@main
+
+      - name: Install water CLI
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/water-rs/cli/releases/latest/download/waterui-cli-installer.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          water --version
+
+      - name: Package iOS simulator client app
+        env:
+          WATERUI_DISABLE_SCCACHE: "1"
+        run: water package --platform ios-simulator --backend apple --debug --path client
+
+      - name: Upload client app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homeroom-client-ios-sim
+          path: client/target/package/
+          retention-days: 90
+          if-no-files-found: error
+
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [changes, rust-lint-test, build-host, build-client]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job outcomes
+        run: |
+          for result in \
+            "${{ needs.changes.result }}" \
+            "${{ needs.rust-lint-test.result }}" \
+            "${{ needs.build-host.result }}" \
+            "${{ needs.build-client.result }}"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "Job failed or cancelled: $result"
+              exit 1
+            fi
+          done
