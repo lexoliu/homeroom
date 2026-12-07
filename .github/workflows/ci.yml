@@ -98,12 +98,22 @@ jobs:
       - name: Stow build cache
         uses: water-rs/stow@main
 
+      - name: Restore water CLI cache
+        id: water-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/water
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+
       - name: Install water CLI
+        if: steps.water-cli-cache.outputs.cache-hit != 'true'
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf \
-            https://github.com/water-rs/cli/releases/latest/download/waterui-cli-installer.sh | sh
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo install --git https://github.com/water-rs/waterui --branch main --locked --debug waterui-cli --bin water
           water --version
+
+      - name: Verify water CLI
+        if: steps.water-cli-cache.outputs.cache-hit == 'true'
+        run: water --version
 
       - name: Package macOS host app
         env:
@@ -137,12 +147,22 @@ jobs:
       - name: Stow build cache
         uses: water-rs/stow@main
 
+      - name: Restore water CLI cache
+        id: water-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/water
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+
       - name: Install water CLI
+        if: steps.water-cli-cache.outputs.cache-hit != 'true'
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf \
-            https://github.com/water-rs/cli/releases/latest/download/waterui-cli-installer.sh | sh
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo install --git https://github.com/water-rs/waterui --branch main --locked --debug waterui-cli --bin water
           water --version
+
+      - name: Verify water CLI
+        if: steps.water-cli-cache.outputs.cache-hit == 'true'
+        run: water --version
 
       - name: Package iOS simulator client app
         env:
