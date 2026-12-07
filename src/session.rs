@@ -90,7 +90,7 @@ pub trait SessionTransport {
     ) -> impl Future<Output = Result<CursorAssetMessage, SessionError>>;
 }
 
-/// Computes a deterministic 64-bit content hash for a cursor bitmap and hotspot.
+/// Computes a deterministic non-zero 64-bit content hash for a cursor bitmap and hotspot.
 #[must_use]
 pub fn hash_cursor_asset(
     width: u16,
@@ -111,9 +111,10 @@ pub fn hash_cursor_asset(
     }]);
     hasher.update(data);
     let digest = hasher.finalize();
-    u64::from_le_bytes([
+    let id = u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    ]);
+    if id == 0 { 1 } else { id }
 }
 
 /// Bounded LRU cache of decoded/received cursor bitmaps on the client.

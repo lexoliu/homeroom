@@ -23,7 +23,12 @@ waterkit-passkey.workspace = true
 waterui.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+futures-core.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
+waterkit-automation.workspace = true
+waterkit-codec.workspace = true
+waterkit-screen.workspace = true
+waterkit-video-core.workspace = true

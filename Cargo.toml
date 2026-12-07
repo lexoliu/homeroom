@@ -60,9 +60,13 @@ opt-level = 2
 [workspace.dependencies]
 homeroom = { path = "." }
 waterui = { git = "https://github.com/water-rs/waterui", branch = "main", default-features = false }
+waterkit-automation = { version = "0.3", default-features = false }
 waterkit-clipboard = { version = "0.3", default-features = false }
+waterkit-codec = { version = "0.3", default-features = false }
 waterkit-fs = { version = "0.3", default-features = false }
 waterkit-passkey = { version = "0.3", default-features = false }
+waterkit-screen = { version = "0.3", default-features = false, features = ["display-stream"] }
+waterkit-video-core = { version = "0.3", default-features = false }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
@@ -74,6 +78,7 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["attributes", "std"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
+futures-core = { version = "0.3", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 reed-solomon-simd = { version = "3.1", default-features = false, features = ["std"] }
@@ -159,6 +164,10 @@ branch = "waterui/v0.11"
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
+[patch.crates-io.waterkit-automation]
+git = "https://github.com/water-rs/waterkit"
+branch = "main"
+
 [patch.crates-io.waterkit-build]
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
@@ -212,6 +221,10 @@ git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
 [patch.crates-io.waterkit-permission]
+git = "https://github.com/water-rs/waterkit"
+branch = "main"
+
+[patch.crates-io.waterkit-screen]
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
