@@ -7,7 +7,7 @@
 //! unique content-hashed cursor bitmap over [`StreamKind::CursorAsset`](homeroom::protocol::StreamKind::CursorAsset).
 
 use homeroom::protocol::{CursorAssetMessage, CursorImageFormat, CursorStateDatagram};
-use sha2::{Digest as _, Sha256};
+use homeroom::session::hash_cursor_asset;
 use thiserror::Error;
 
 use crate::input::DisplayBounds;
@@ -33,21 +33,7 @@ pub fn compute_cursor_id(
     format: CursorImageFormat,
     data: &[u8],
 ) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(width.to_le_bytes());
-    hasher.update(height.to_le_bytes());
-    hasher.update(hotspot_x.to_le_bytes());
-    hasher.update(hotspot_y.to_le_bytes());
-    hasher.update([match format {
-        CursorImageFormat::Rgba8 => 0u8,
-        CursorImageFormat::Png => 1u8,
-    }]);
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let id = u64::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
-    if id == 0 { 1 } else { id }
+    hash_cursor_asset(width, height, hotspot_x, hotspot_y, format, data)
 }
 
 /// Stateful host cursor observer that tracks the active virtual display bounds

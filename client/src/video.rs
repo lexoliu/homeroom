@@ -7,7 +7,7 @@
 //! WaterUI's GPU device via [`DecodedFrameUploader`] and publishes them as an
 //! [`ExternalFrame`] with [`FrameColor::BT2020_PQ`] (or [`FrameColor::BT709_VIDEO`]).
 
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use homeroom::protocol::DisplayMode;
@@ -117,22 +117,16 @@ pub const fn frame_color_for_display(display: DisplayMode) -> FrameColor {
     }
 }
 
-#[derive(Debug, Default)]
-struct OutputSlot {
-    epoch: u64,
-    output: Option<FrameOutput>,
-}
-
 /// Single-owner presenter held by the client decode worker.
 ///
-/// Keeps `DecodedFrameUploader` unshared (zero lock held during IOSurface
-/// import) while tracking GPU device replacements published by
-/// [`RemoteDesktopSource::start`].
+/// Receives GPU presentation outputs over a lock-free channel from
+/// [`RemoteDesktopSource::start`] and keeps [`DecodedFrameUploader`] unshared
+/// while importing `IOSurface` planes onto WaterUI's GPU device.
 #[derive(Debug)]
 pub struct ClientVideoPresenter {
-    slot: Arc<Mutex<OutputSlot>>,
+    output_rx: Receiver<FrameOutput>,
+    output: Option<FrameOutput>,
     uploader: DecodedFrameUploader,
-    uploader_epoch: u64,
 }
 
 impl ClientVideoPresenter {
@@ -149,29 +143,44 @@ impl ClientVideoPresenter {
         decoded: DecodedFrame,
         color: FrameColor,
     ) -> Result<bool, ClientVideoError> {
-        let (epoch, output) = {
-            let mut guard = self.slot.lock().expect("output slot mutex poisoned");
-            let Some(output) = guard.output.clone() else {
-                return Ok(false);
-            };
-            if output.is_retired() {
-                guard.output = None;
-                return Err(ClientVideoError::Retired(RetiredOutput));
-            }
-            (guard.epoch, output)
-        };
-        if epoch != self.uploader_epoch {
+        while let Ok(next_output) = self.output_rx.try_recv() {
+            self.output = Some(next_output);
             self.uploader = DecodedFrameUploader::new();
-            self.uploader_epoch = epoch;
         }
+        let Some(output) = self.output.as_ref() else {
+            return Ok(false);
+        };
+        if output.is_retired() {
+            self.output = None;
+            return Err(ClientVideoError::Retired(RetiredOutput));
+        }
+
+        #[cfg(target_vendor = "apple")]
+        let attachments = decoded
+            .cv_pixel_buffer()
+            .map(waterui::graphics::gpu::interop::metal::VideoAttachments::from_pixel_buffer)
+            .transpose()?;
+
         let gpu_frame = self
             .uploader
             .upload(decoded, output.device(), output.queue());
+        #[cfg(target_vendor = "apple")]
+        let mut external = ExternalFrame::yuv(
+            gpu_frame.y_texture().clone(),
+            gpu_frame.uv_texture().clone(),
+            color,
+        )?;
+        #[cfg(target_vendor = "apple")]
+        {
+            external.attachments = attachments;
+        }
+        #[cfg(not(target_vendor = "apple"))]
         let external = ExternalFrame::yuv(
             gpu_frame.y_texture().clone(),
             gpu_frame.uv_texture().clone(),
             color,
         )?;
+
         output.present(external)?;
         Ok(true)
     }
@@ -180,7 +189,7 @@ impl ClientVideoPresenter {
 /// WaterUI [`ExternalFrameSource`] feeding the remote desktop layer.
 #[derive(Debug)]
 pub struct RemoteDesktopSource {
-    slot: Arc<Mutex<OutputSlot>>,
+    output_tx: Sender<FrameOutput>,
     hdr_pq: bool,
 }
 
@@ -188,16 +197,13 @@ impl RemoteDesktopSource {
     /// Creates a matched `(source, presenter)` pair for one remote desktop view.
     #[must_use]
     pub fn new(hdr_pq: bool) -> (Self, ClientVideoPresenter) {
-        let slot = Arc::new(Mutex::new(OutputSlot::default()));
+        let (output_tx, output_rx) = mpsc::channel();
         (
-            Self {
-                slot: Arc::clone(&slot),
-                hdr_pq,
-            },
+            Self { output_tx, hdr_pq },
             ClientVideoPresenter {
-                slot,
+                output_rx,
+                output: None,
                 uploader: DecodedFrameUploader::new(),
-                uploader_epoch: 0,
             },
         )
     }
@@ -205,9 +211,7 @@ impl RemoteDesktopSource {
 
 impl ExternalFrameSource for RemoteDesktopSource {
     fn start(&mut self, output: FrameOutput) {
-        let mut guard = self.slot.lock().expect("output slot mutex poisoned");
-        guard.epoch = guard.epoch.wrapping_add(1);
-        guard.output = Some(output);
+        let _ = self.output_tx.send(output);
     }
 
     fn is_opaque(&self) -> bool {

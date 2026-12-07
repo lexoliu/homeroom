@@ -8,7 +8,7 @@
 use core::num::NonZeroU32;
 use std::time::Duration;
 
-use homeroom::protocol::{ControlMessage, DisplayMode};
+use homeroom::protocol::DisplayMode;
 use thiserror::Error;
 use waterkit_automation::{
     BackingScale, DisplayHost, DynamicRange, Error as AutomationError, RefreshRate, VirtualDisplay,
@@ -190,23 +190,23 @@ pub fn display_mode_to_encoder_config(
         .enable_ltr(true)
 }
 
-/// Result of encoding one captured [`PixelBuffer`] on the host.
+/// Result of encoding one frame on the host.
 #[derive(Debug)]
 pub struct EncodedHostFrame {
-    /// Out-of-band `hvcC` configuration emitted once after the first frame of a
-    /// codec epoch, ready to send on [`StreamKind::Control`](homeroom::protocol::StreamKind::Control).
-    pub codec_config: Option<ControlMessage>,
+    /// Out-of-band `hvcC` configuration emitted once after the first frame of this
+    /// encoder instance, ready to pass to
+    /// [`HostSession::publish_codec_config`](homeroom::session::HostSession::publish_codec_config).
+    pub hvcc: Option<Vec<u8>>,
     /// Encoded access units produced for this input frame (normally 1 in `LowLatency` mode).
     pub packets: Vec<EncodedPacket>,
 }
 
-/// Stateful VideoToolbox hardware encoder tracking `codec_epoch` and out-of-band `hvcC`.
+/// Stateful VideoToolbox hardware encoder tracking out-of-band `hvcC` publication.
 #[derive(Debug)]
 pub struct HostVideoEncoder {
     encoder: Encoder,
     display: DisplayMode,
-    codec_epoch: u16,
-    sent_codec_config: bool,
+    emitted_hvcc: bool,
     frame_duration: Duration,
 }
 
@@ -219,7 +219,6 @@ impl HostVideoEncoder {
     pub fn open(
         display: DisplayMode,
         initial_bitrate_bps: u64,
-        codec_epoch: u16,
     ) -> Result<Self, VideoPipelineError> {
         let cfg = display_mode_to_encoder_config(display, initial_bitrate_bps);
         let encoder = Encoder::open(cfg)?;
@@ -227,16 +226,15 @@ impl HostVideoEncoder {
         Ok(Self {
             encoder,
             display,
-            codec_epoch,
-            sent_codec_config: false,
+            emitted_hvcc: false,
             frame_duration: Duration::from_nanos(1_000_000_000 / fps),
         })
     }
 
-    /// Active codec epoch matching [`VideoShardHeader::codec_epoch`](homeroom::protocol::VideoShardHeader::codec_epoch).
+    /// Active [`DisplayMode`] this encoder is configured for.
     #[must_use]
-    pub const fn codec_epoch(&self) -> u16 {
-        self.codec_epoch
+    pub const fn display(&self) -> DisplayMode {
+        self.display
     }
 
     /// Updates target average bitrate live in response to congestion control feedback.
@@ -268,23 +266,69 @@ impl HostVideoEncoder {
         let packets = self
             .encoder
             .encode_pixel_buffer(frame.cv_pixel_buffer(), opts)?;
-        let codec_config = if !self.sent_codec_config
+        Ok(self.finish_encode(packets))
+    }
+
+    /// Encodes a CPU-resident 10-bit P010 frame (used for HDR hardware tests and
+    /// synthetic sources).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VideoPipelineError::Codec`] if encoding fails.
+    pub fn encode_p010(
+        &mut self,
+        p010: &[u8],
+        pts: Duration,
+        force_keyframe: bool,
+    ) -> Result<EncodedHostFrame, VideoPipelineError> {
+        let opts = EncodeFrameOptions {
+            pts: Some(pts),
+            duration: Some(self.frame_duration),
+            force_keyframe,
+        };
+        let packets = self.encoder.encode_p010(p010, opts)?;
+        Ok(self.finish_encode(packets))
+    }
+
+    /// Encodes a CPU-resident 8-bit NV12 frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VideoPipelineError::Codec`] if encoding fails.
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        pts: Duration,
+        force_keyframe: bool,
+    ) -> Result<EncodedHostFrame, VideoPipelineError> {
+        let opts = EncodeFrameOptions {
+            pts: Some(pts),
+            duration: Some(self.frame_duration),
+            force_keyframe,
+        };
+        let packets = self.encoder.encode_nv12(nv12, opts)?;
+        Ok(self.finish_encode(packets))
+    }
+
+    /// Flushes any buffered frames from the VideoToolbox encoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VideoPipelineError::Codec`] if flushing fails.
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, VideoPipelineError> {
+        Ok(self.encoder.flush()?)
+    }
+
+    fn finish_encode(&mut self, packets: Vec<EncodedPacket>) -> EncodedHostFrame {
+        let hvcc = if !self.emitted_hvcc
             && let Some(hvcc) = self.encoder.codec_config()
         {
-            self.sent_codec_config = true;
-            Some(ControlMessage::CodecConfig {
-                codec_epoch: self.codec_epoch,
-                hvcc,
-                display: self.display,
-                hdr_metadata: None,
-            })
+            self.emitted_hvcc = true;
+            Some(hvcc)
         } else {
             None
         };
-        Ok(EncodedHostFrame {
-            codec_config,
-            packets,
-        })
+        EncodedHostFrame { hvcc, packets }
     }
 }
 
@@ -318,7 +362,7 @@ impl HostDisplayPipeline {
         let scfg = display_mode_to_stream_config(mode)?;
         let mut stream = DisplayStream::new(display.id(), scfg).await?;
         stream.resume().await?;
-        let encoder = HostVideoEncoder::open(mode, initial_bitrate_bps, 0)?;
+        let encoder = HostVideoEncoder::open(mode, initial_bitrate_bps)?;
         Ok(Self {
             display,
             stream,
@@ -342,10 +386,18 @@ impl HostDisplayPipeline {
         self.display.apply_mode(vmode)?;
         let scfg = display_mode_to_stream_config(mode)?;
         self.stream.update_config(scfg).await?;
-        let next_epoch = self.encoder.codec_epoch().wrapping_add(1);
-        self.encoder = HostVideoEncoder::open(mode, bitrate_bps, next_epoch)?;
+        self.encoder = HostVideoEncoder::open(mode, bitrate_bps)?;
         self.mode = mode;
         Ok(self.bounds())
+    }
+
+    /// Updates target encoder bitrate live in response to GCC feedback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VideoPipelineError::Codec`] if VideoToolbox rejects the update.
+    pub fn set_bitrate(&mut self, bits_per_second: u64) -> Result<(), VideoPipelineError> {
+        self.encoder.set_bitrate(bits_per_second)
     }
 
     /// Current virtual display bounds in macOS global coordinates for input clamping
@@ -446,5 +498,151 @@ mod tests {
         assert_eq!(ecfg.input_pixel_format(), InputPixelFormat::Nv12);
         assert_eq!(ecfg.color_info().transfer, TransferFunction::Sdr);
         assert_eq!(ecfg.color_info().primaries, ColorPrimaries::Bt709);
+    }
+
+    #[test]
+    #[ignore = "requires Apple VideoToolbox XPC; run with STOW_TEST_SANDBOX=off"]
+    fn hardware_hevc_main10_pq_encode_fec_recovery_and_decode_roundtrip() {
+        use homeroom::fec::{
+            EncodedFrameShards, FecConfig, FecEncoder, FrameReassembler, ReassemblyEvent,
+        };
+        use homeroom::protocol::{VideoShardFlags, VideoShardHeader};
+        use waterkit_codec::{DecodePacket, Decoder, DecoderConfig};
+
+        let mode = DisplayMode {
+            pixel_width: 640,
+            pixel_height: 360,
+            scale_factor: 2.0,
+            refresh_hz: 60,
+            hdr_pq: true,
+        };
+        let mut encoder = HostVideoEncoder::open(mode, 8_000_000).expect("open P010 HEVC encoder");
+
+        // Build synthetic 10-bit P010 frames (Y: W*H u16, UV: W*(H/2) u16, MSB-aligned 10-bit).
+        let y_samples = (mode.pixel_width * mode.pixel_height) as usize;
+        let uv_samples = (mode.pixel_width * (mode.pixel_height / 2)) as usize;
+        let mut p010 = vec![0u8; (y_samples + uv_samples) * 2];
+
+        let mut fec = FecEncoder::new(FecConfig {
+            max_datagram_payload: 1200,
+            parity_ratio_bps: 2000,
+            min_parity_shards: 2,
+        })
+        .expect("valid FEC config");
+        let mut reassembler = FrameReassembler::new(3);
+        reassembler.set_epoch(1);
+        let mut shard_slab = EncodedFrameShards::default();
+
+        let mut hvcc = None;
+        let mut decoder: Option<Decoder> = None;
+        let mut decoded_count = 0usize;
+
+        for frame_idx in 0u32..5 {
+            // Vary luma gradient each frame so P-frames carry real motion/delta.
+            for (i, chunk) in p010[..y_samples * 2]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                let code10 = (64 + ((i + frame_idx as usize * 37) % 800)) as u16;
+                let sample = code10 << 6;
+                chunk.copy_from_slice(&sample.to_le_bytes());
+            }
+            for chunk in p010[y_samples * 2..].as_chunks_mut::<2>().0 {
+                // Neutral 10-bit chroma (512 << 6 = 0x8000).
+                chunk.copy_from_slice(&(512u16 << 6).to_le_bytes());
+            }
+
+            if frame_idx == 2 {
+                encoder
+                    .set_bitrate(12_000_000)
+                    .expect("live bitrate update");
+            }
+
+            let pts = Duration::from_micros(u64::from(frame_idx) * 16_667);
+            let encoded = encoder
+                .encode_p010(&p010, pts, frame_idx == 0)
+                .expect("encode P010 frame");
+            if let Some(cfg) = encoded.hvcc {
+                assert!(!cfg.is_empty());
+                // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (`hvcC`):
+                // byte 1[4:0] = general_profile_idc (2 = Main10),
+                // byte 16[1:0] = chromaFormat (1 = 4:2:0),
+                // byte 17[2:0] = bitDepthLumaMinus8 (2 = 10-bit),
+                // byte 18[2:0] = bitDepthChromaMinus8 (2 = 10-bit).
+                assert!(cfg.len() >= 23, "hvcC too short: {} bytes", cfg.len());
+                assert_eq!(cfg[1] & 0x1f, 2, "expected HEVC Main10 profile in hvcC");
+                assert_eq!(cfg[16] & 0x03, 1, "expected 4:2:0 chroma in hvcC");
+                assert_eq!(cfg[17] & 0x07, 2, "expected 10-bit luma in hvcC");
+                assert_eq!(cfg[18] & 0x07, 2, "expected 10-bit chroma in hvcC");
+                hvcc = Some(cfg);
+            }
+
+            for pkt in encoded.packets {
+                let Some(cfg) = hvcc.as_deref() else {
+                    panic!("packet emitted before hvcC");
+                };
+                let dec = decoder.get_or_insert_with(|| {
+                    Decoder::open(
+                        DecoderConfig::new(CodecType::H265, mode.pixel_width, mode.pixel_height)
+                            .codec_config(cfg)
+                            .real_time(true),
+                    )
+                    .expect("open real-time HEVC Main10 decoder")
+                });
+
+                let flags = if pkt.is_keyframe {
+                    VideoShardFlags::KEYFRAME
+                } else {
+                    VideoShardFlags::empty()
+                };
+                fec.encode_frame_into(
+                    1,
+                    frame_idx + 1,
+                    frame_idx * 16_667,
+                    flags,
+                    &pkt.data,
+                    &mut shard_slab,
+                )
+                .expect("FEC encode");
+
+                // Simulate losing shard 0 of every block to prove real RS recovery on live HEVC AUs.
+                for datagram in shard_slab.iter() {
+                    let (hdr, _) = VideoShardHeader::decode(datagram).expect("valid header");
+                    if hdr.shard_idx == 0 {
+                        continue;
+                    }
+                    for ev in reassembler.ingest(datagram).expect("FEC ingest") {
+                        if let ReassemblyEvent::Frame(rebuilt) = ev {
+                            assert!(rebuilt.recovered_shards >= 1);
+                            assert_eq!(rebuilt.payload, pkt.data);
+                            for decoded in dec.decode(DecodePacket::new(
+                                &rebuilt.payload,
+                                Duration::from_micros(u64::from(rebuilt.pts_us)),
+                            )) {
+                                let frame = decoded.expect("hardware decode succeeded");
+                                assert_eq!(frame.width(), mode.pixel_width);
+                                assert_eq!(frame.height(), mode.pixel_height);
+                                assert!(
+                                    frame.io_surface().is_some(),
+                                    "expected zero-copy IOSurface"
+                                );
+                                assert!(
+                                    frame.cv_pixel_buffer().is_some(),
+                                    "expected CVPixelBuffer handle"
+                                );
+                                decoded_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = encoder.flush().expect("flush encoder");
+        assert!(hvcc.is_some(), "encoder never emitted hvcC");
+        assert_eq!(decoded_count, 5, "expected all 5 10-bit PQ frames decoded");
     }
 }
