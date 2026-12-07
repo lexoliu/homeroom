@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 pub mod input;
 pub mod passkey;
+pub mod video;
 
 use homeroom::HostName;
 use serde::{Deserialize, Serialize};

@@ -16,6 +16,8 @@ pub mod cursor;
 pub mod input;
 pub mod passkey;
 pub mod tailscale;
+#[cfg(target_os = "macos")]
+pub mod video;
 
 use credentials::HostCredentialStore;
 use tailscale::TailnetSelf;
