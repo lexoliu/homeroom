@@ -1,12 +1,18 @@
-//! Home Room: remote desktop from an iPad client to a Mac host over a direct
-//! Tailscale path.
+//! Home Room: remote desktop from an iPad (or browser) client to a Mac host
+//! over a direct Tailscale WebTransport path.
 //!
-//! This crate holds the platform-independent types shared by `homeroom-host`
-//! (macOS) and `homeroom-client` (iPadOS).
+//! This crate holds the platform-independent core shared by `homeroom-host`
+//! (macOS), `homeroom-client` (iPadOS), and future WebAssembly clients:
+//! validated host names, the v1 wire protocol, Reed-Solomon SIMD FEC video
+//! framing, delay-gradient congestion control, and Passkey authentication.
 
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 
+pub mod auth;
+pub mod fec;
 mod host_name;
+pub mod protocol;
+pub mod rate_control;
 
 pub use host_name::{HostName, HostNameError};
