@@ -22,6 +22,11 @@ publish = false
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = []
+# Platform clipboard bridge built on `waterkit-clipboard`.
+clipboard = ["dep:waterkit-clipboard"]
+
 [dependencies]
 base64.workspace = true
 ciborium.workspace = true
@@ -32,6 +37,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+waterkit-clipboard = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-channel = { version = "2.5", default-features = false }
@@ -54,10 +60,13 @@ opt-level = 2
 [workspace.dependencies]
 homeroom = { path = "." }
 waterui = { git = "https://github.com/water-rs/waterui", branch = "main", default-features = false }
+waterkit-clipboard = { version = "0.3", default-features = false }
 waterkit-fs = { version = "0.3", default-features = false }
 waterkit-passkey = { version = "0.3", default-features = false }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDictionary", "NSGeometry", "NSString"] }
 
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

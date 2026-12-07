@@ -12,6 +12,7 @@ use waterui::task::{spawn, spawn_local};
 use waterui::window::Window;
 
 pub mod credentials;
+pub mod cursor;
 pub mod input;
 pub mod passkey;
 pub mod tailscale;

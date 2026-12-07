@@ -12,6 +12,8 @@
 
 pub mod auth;
 pub mod clipboard;
+#[cfg(feature = "clipboard")]
+pub mod clipboard_bridge;
 pub mod drag;
 pub mod fec;
 mod host_name;

@@ -37,6 +37,25 @@ impl DisplayBounds {
         let max_y = self.origin_y + (self.height_pt - 1.0).max(0.0);
         (x.clamp(self.origin_x, max_x), y.clamp(self.origin_y, max_y))
     }
+
+    /// Maps a global macOS display point into client display pixels when the
+    /// point lies inside this virtual display; returns `None` when outside.
+    #[must_use]
+    pub fn global_pt_to_client_px(&self, x: f64, y: f64) -> Option<(f32, f32)> {
+        if x < self.origin_x
+            || y < self.origin_y
+            || x >= self.origin_x + self.width_pt
+            || y >= self.origin_y + self.height_pt
+        {
+            return None;
+        }
+        let scale = self.scale_factor.max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let px_x = ((x - self.origin_x) * scale) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let px_y = ((y - self.origin_y) * scale) as f32;
+        Some((px_x, px_y))
+    }
 }
 
 /// Tracks the remote pointer's clamped global coordinates and pressed buttons
