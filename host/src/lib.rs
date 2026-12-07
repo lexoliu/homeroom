@@ -11,6 +11,8 @@ use waterui::preview;
 use waterui::task::{spawn, spawn_local};
 use waterui::window::Window;
 
+pub mod credentials;
+pub mod input;
 mod tailscale;
 
 use tailscale::TailnetSelf;
