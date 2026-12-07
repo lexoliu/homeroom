@@ -30,6 +30,8 @@ clipboard = ["dep:waterkit-clipboard"]
 [dependencies]
 base64.workspace = true
 ciborium.workspace = true
+futures-io.workspace = true
+futures-util.workspace = true
 p256.workspace = true
 postcard.workspace = true
 reed-solomon-simd.workspace = true
@@ -40,8 +42,8 @@ thiserror.workspace = true
 waterkit-clipboard = { workspace = true, optional = true }
 
 [dev-dependencies]
-async-channel = { version = "2.5", default-features = false }
-futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+async-channel.workspace = true
+futures-lite.workspace = true
 
 [profile.release]
 opt-level = 3
@@ -76,13 +78,22 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["attributes", "std"] }
+async-channel = { version = "2.5", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
+bytes = { version = "1.12", default-features = false, features = ["std"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
 futures-core = { version = "0.3", default-features = false }
+futures-io = { version = "0.3", default-features = false, features = ["std"] }
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+getrandom = { version = "0.4", default-features = false, features = ["std"] }
+http-kit = { git = "https://github.com/zen-rs/http-kit", branch = "main", default-features = false, features = ["std", "wt"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 reed-solomon-simd = { version = "3.1", default-features = false, features = ["std"] }
 sha2 = { version = "0.11", default-features = false }
+skyzen = { git = "https://github.com/zen-rs/skyzen", branch = "main", default-features = false }
+zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false }
 
 [patch.crates-io.cherenkov]
 git = "https://github.com/water-rs/waterui"

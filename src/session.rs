@@ -516,6 +516,12 @@ impl<T: SessionTransport> HostSession<T> {
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
+
+    /// Unwraps and returns the underlying transport after handshake completion.
+    #[must_use]
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
 }
 
 /// Passkey assertion returned by the platform authenticator during client handshake.
@@ -592,17 +598,19 @@ impl<T: SessionTransport> ClientSession<T> {
     /// Runs the client half of the Passkey authentication handshake.
     ///
     /// `sign_challenge` receives `(rp_id, expected_challenge, allowed_credential_ids)`
-    /// and invokes the platform Passkey provider (`ASAuthorization` or `navigator.credentials.get`).
+    /// and asynchronously invokes the platform Passkey provider
+    /// (`ASAuthorization` on Apple or `navigator.credentials.get` in browsers).
     ///
     /// # Errors
     ///
     /// Returns [`SessionError`] on transport, protocol, or authentication failure.
-    pub async fn connect_handshake<F>(
+    pub async fn connect_handshake<F, Fut>(
         &mut self,
         sign_challenge: F,
     ) -> Result<DisplayMode, SessionError>
     where
-        F: FnOnce(&str, &[u8; 32], &[Vec<u8>]) -> Result<ClientAuthAssertion, SessionError>,
+        F: FnOnce(String, [u8; 32], Vec<Vec<u8>>) -> Fut,
+        Fut: Future<Output = Result<ClientAuthAssertion, SessionError>>,
     {
         let max_dgram = u16::try_from(self.transport.max_datagram_payload()).unwrap_or(u16::MAX);
         self.transport
@@ -633,7 +641,7 @@ impl<T: SessionTransport> ClientSession<T> {
             AuthBindingKind::CertBound => ChallengeBinding::CertBound(leaf_cert_sha256),
         };
         let challenge = compute_auth_challenge(&binding, &host_nonce);
-        let assertion = sign_challenge(&rp_id, &challenge, &allowed_credential_ids)?;
+        let assertion = sign_challenge(rp_id, challenge, allowed_credential_ids).await?;
 
         self.transport
             .send_control(&ControlMessage::AuthAssertion {
@@ -745,6 +753,12 @@ impl<T: SessionTransport> ClientSession<T> {
     #[must_use]
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
+    }
+
+    /// Unwraps and returns the underlying transport after handshake completion.
+    #[must_use]
+    pub fn into_transport(self) -> T {
+        self.transport
     }
 }
 
@@ -941,8 +955,8 @@ mod tests {
             // 1. Concurrent Passkey handshake over paired transport.
             let (h_res, c_res) = futures_lite::future::zip(
                 host.accept_handshake(&mut creds),
-                client.connect_handshake(|rp_id, challenge, _| {
-                    Ok(sign_assertion(&sk, rp_id, challenge, 1))
+                client.connect_handshake(|rp_id, challenge, _| async move {
+                    Ok(sign_assertion(&sk, &rp_id, &challenge, 1))
                 }),
             )
             .await;
@@ -1102,8 +1116,8 @@ mod tests {
 
             let (h_res, c_res) = futures_lite::future::zip(
                 host.accept_handshake(&mut creds),
-                client.connect_handshake(|rp_id, challenge, _| {
-                    Ok(sign_assertion(&sk, rp_id, challenge, 1))
+                client.connect_handshake(|rp_id, challenge, _| async move {
+                    Ok(sign_assertion(&sk, &rp_id, &challenge, 1))
                 }),
             )
             .await;
