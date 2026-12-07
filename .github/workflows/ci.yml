@@ -81,9 +81,44 @@ jobs:
       - name: Doc tests
         run: cargo test --doc --workspace
 
+  water-cli:
+    name: Prepare water CLI
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.host == 'true' || needs.changes.outputs.client == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore water CLI cache
+        id: water-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/water
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+
+      - name: Rust toolchain
+        if: steps.water-cli-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Stow build cache
+        if: steps.water-cli-cache.outputs.cache-hit != 'true'
+        uses: water-rs/stow@main
+
+      - name: Install water CLI
+        if: steps.water-cli-cache.outputs.cache-hit != 'true'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          cargo install --git https://github.com/water-rs/waterui --branch main --locked --debug waterui-cli --bin water
+          water --version
+
+      - name: Verify water CLI
+        if: steps.water-cli-cache.outputs.cache-hit == 'true'
+        run: water --version
+
   build-host:
     name: Build host app (macOS)
-    needs: changes
+    needs: [changes, water-cli]
     if: github.event_name != 'pull_request' || needs.changes.outputs.host == 'true'
     runs-on: macos-26
     steps:
@@ -98,21 +133,14 @@ jobs:
       - name: Stow build cache
         uses: water-rs/stow@main
 
-      - name: Restore water CLI cache
-        id: water-cli-cache
-        uses: actions/cache@v4
+      - name: Restore water CLI
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/water
           key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
-
-      - name: Install water CLI
-        if: steps.water-cli-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo install --git https://github.com/water-rs/waterui --branch main --locked --debug waterui-cli --bin water
-          water --version
+          fail-on-cache-miss: true
 
       - name: Verify water CLI
-        if: steps.water-cli-cache.outputs.cache-hit == 'true'
         run: water --version
 
       - name: Package macOS host app
@@ -130,7 +158,7 @@ jobs:
 
   build-client:
     name: Build client app (iOS simulator)
-    needs: changes
+    needs: [changes, water-cli]
     if: github.event_name != 'pull_request' || needs.changes.outputs.client == 'true'
     runs-on: macos-26
     steps:
@@ -147,21 +175,14 @@ jobs:
       - name: Stow build cache
         uses: water-rs/stow@main
 
-      - name: Restore water CLI cache
-        id: water-cli-cache
-        uses: actions/cache@v4
+      - name: Restore water CLI
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/water
           key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
-
-      - name: Install water CLI
-        if: steps.water-cli-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo install --git https://github.com/water-rs/waterui --branch main --locked --debug waterui-cli --bin water
-          water --version
+          fail-on-cache-miss: true
 
       - name: Verify water CLI
-        if: steps.water-cli-cache.outputs.cache-hit == 'true'
         run: water --version
 
       - name: Package iOS simulator client app
@@ -180,7 +201,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, rust-lint-test, build-host, build-client]
+    needs: [changes, rust-lint-test, water-cli, build-host, build-client]
     runs-on: ubuntu-latest
     steps:
       - name: Check job outcomes
@@ -188,6 +209,7 @@ jobs:
           for result in \
             "${{ needs.changes.result }}" \
             "${{ needs.rust-lint-test.result }}" \
+            "${{ needs.water-cli.result }}" \
             "${{ needs.build-host.result }}" \
             "${{ needs.build-client.result }}"; do
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
