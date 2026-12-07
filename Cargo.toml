@@ -23,11 +23,17 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
+base64.workspace = true
+ciborium.workspace = true
+p256.workspace = true
+postcard.workspace = true
+reed-solomon-simd.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 
 [profile.release]
 opt-level = 3
@@ -52,6 +58,12 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["attributes", "std"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+ciborium = { version = "0.2", default-features = false, features = ["std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+reed-solomon-simd = { version = "3.1", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false }
 
 [patch.crates-io.cherenkov]
 git = "https://github.com/water-rs/waterui"
