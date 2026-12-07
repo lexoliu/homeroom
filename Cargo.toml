@@ -55,6 +55,7 @@ opt-level = 2
 homeroom = { path = "." }
 waterui = { git = "https://github.com/water-rs/waterui", branch = "main", default-features = false }
 waterkit-fs = { version = "0.3", default-features = false }
+waterkit-passkey = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 
@@ -194,6 +195,10 @@ git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
 [patch.crates-io.waterkit-menu]
+git = "https://github.com/water-rs/waterkit"
+branch = "main"
+
+[patch.crates-io.waterkit-passkey]
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
 

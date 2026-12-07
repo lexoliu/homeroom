@@ -11,12 +11,15 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
+base64.workspace = true
 homeroom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 waterkit-fs.workspace = true
+waterkit-passkey.workspace = true
 waterui.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

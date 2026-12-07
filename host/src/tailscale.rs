@@ -5,13 +5,17 @@
 //! MagicDNS name and tailnet addresses as JSON. Everything here is blocking I/O;
 //! callers run it on a background executor.
 
+use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use homeroom::{HostName, HostNameError};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tracing::{debug, instrument};
 
@@ -86,6 +90,28 @@ pub enum TailscaleError {
     /// The `Self` node carried no tailnet IPv4.
     #[error("`tailscale status` reports no tailnet IPv4 address for this Mac.")]
     NoIpv4,
+    /// `tailscale cert` failed to provision a TLS certificate for this MagicDNS name.
+    #[error("`tailscale cert` failed ({status}): {stderr}")]
+    CertFailed {
+        /// Exit status from `tailscale cert`.
+        status: ExitStatus,
+        /// CLI stderr output.
+        stderr: String,
+    },
+    /// The PEM file did not contain a valid `BEGIN CERTIFICATE` block.
+    #[error("invalid TLS certificate PEM: {0}")]
+    MalformedCertPem(&'static str),
+}
+
+/// Provisioned Tailscale HTTPS certificate and key paths plus leaf SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscaleCert {
+    /// Path to the PEM certificate chain file.
+    pub cert_path: PathBuf,
+    /// Path to the PEM private key file.
+    pub key_path: PathBuf,
+    /// SHA-256 digest of the leaf DER certificate (used in WebTransport `CertBound` auth).
+    pub leaf_cert_sha256: [u8; 32],
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,4 +182,103 @@ pub fn self_status() -> Result<TailnetSelf, TailscaleError> {
         dns_name,
         tailnet_ipv4,
     })
+}
+
+/// Provisions or renews a Let's Encrypt TLS certificate for `dns_name` via
+/// `tailscale cert` so both native and browser WebTransport clients trust it
+/// without self-signed prompts.
+///
+/// # Errors
+///
+/// Returns [`TailscaleError`] if the CLI is missing, `tailscale cert` fails
+/// (for example when HTTPS certificates are not enabled on the tailnet), or the
+/// emitted PEM cannot be parsed.
+#[instrument(skip(cert_path, key_path))]
+pub fn provision_tls_cert(
+    dns_name: &HostName,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<TailscaleCert, TailscaleError> {
+    if !Path::new(TAILSCALE_CLI).exists() {
+        return Err(TailscaleError::CliMissing {
+            path: TAILSCALE_CLI,
+        });
+    }
+    let output = Command::new(TAILSCALE_CLI)
+        .arg("cert")
+        .arg("--cert-file")
+        .arg(cert_path)
+        .arg("--key-file")
+        .arg(key_path)
+        .arg(dns_name.as_str())
+        .output()
+        .map_err(|source| TailscaleError::SpawnFailed {
+            path: TAILSCALE_CLI,
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(TailscaleError::CertFailed {
+            status: output.status,
+            stderr,
+        });
+    }
+    let pem = fs::read_to_string(cert_path).map_err(|source| TailscaleError::SpawnFailed {
+        path: TAILSCALE_CLI,
+        source,
+    })?;
+    let leaf_cert_sha256 = leaf_cert_sha256_from_pem(&pem)?;
+    Ok(TailscaleCert {
+        cert_path: cert_path.to_path_buf(),
+        key_path: key_path.to_path_buf(),
+        leaf_cert_sha256,
+    })
+}
+
+/// Extracts the first `CERTIFICATE` block from a PEM chain and returns the
+/// SHA-256 digest of its DER bytes.
+///
+/// # Errors
+///
+/// Returns [`TailscaleError::MalformedCertPem`] if no valid PEM certificate is found.
+pub fn leaf_cert_sha256_from_pem(pem: &str) -> Result<[u8; 32], TailscaleError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem.find(BEGIN).ok_or(TailscaleError::MalformedCertPem(
+        "missing BEGIN CERTIFICATE",
+    ))? + BEGIN.len();
+    let rest = &pem[start..];
+    let end = rest
+        .find(END)
+        .ok_or(TailscaleError::MalformedCertPem("missing END CERTIFICATE"))?;
+    let b64: String = rest[..end]
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    if b64.is_empty() {
+        return Err(TailscaleError::MalformedCertPem("empty certificate block"));
+    }
+    let der = STANDARD
+        .decode(b64)
+        .map_err(|_| TailscaleError::MalformedCertPem("invalid base64"))?;
+    Ok(Sha256::digest(&der).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_first_certificate_in_pem_chain() {
+        let leaf_der = b"fake-leaf-certificate-der-bytes";
+        let intermediate_der = b"fake-intermediate-der";
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n\
+             -----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(leaf_der),
+            STANDARD.encode(intermediate_der),
+        );
+        let expected: [u8; 32] = Sha256::digest(leaf_der).into();
+        assert_eq!(leaf_cert_sha256_from_pem(&pem).unwrap(), expected);
+    }
 }
