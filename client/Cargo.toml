@@ -11,7 +11,7 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
-homeroom.workspace = true
+homeroom = { workspace = true, features = ["clipboard"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
