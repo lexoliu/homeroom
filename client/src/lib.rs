@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+pub mod input;
 pub mod passkey;
 
 use homeroom::HostName;

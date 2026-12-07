@@ -17,4 +17,4 @@ thiserror.workspace = true
 tracing.workspace = true
 waterkit-fs.workspace = true
 waterkit-passkey.workspace = true
-waterui = { workspace = true, features = ["text-field"] }
+waterui = { workspace = true, features = ["gpu", "text-field"] }

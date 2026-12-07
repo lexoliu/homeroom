@@ -1,0 +1,5 @@
+[env]
+# Match WaterUI's Apple deployment target requirement for `cherenkov-gpu`
+# (`waterui` Cargo.toml `apple-deployment-targets = { macos = "26.0", ios = "26.0" }`).
+MACOSX_DEPLOYMENT_TARGET = "26.0"
+IPHONEOS_DEPLOYMENT_TARGET = "26.0"
