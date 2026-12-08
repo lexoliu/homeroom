@@ -20,5 +20,6 @@ mod host_name;
 pub mod protocol;
 pub mod rate_control;
 pub mod session;
+pub mod wire_stream;
 
 pub use host_name::{HostName, HostNameError};

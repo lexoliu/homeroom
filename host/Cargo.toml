@@ -11,7 +11,11 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
+async-channel.workspace = true
 base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
 homeroom = { workspace = true, features = ["clipboard"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -24,11 +28,20 @@ waterui.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 futures-core.workspace = true
+futures-lite.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
+skyzen = { workspace = true, features = ["rt", "webtransport"] }
 waterkit-automation.workspace = true
 waterkit-codec.workspace = true
 waterkit-screen.workspace = true
 waterkit-video-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+homeroom-client = { path = "../client" }
+p256.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
+zenwave = { workspace = true, features = ["std", "hyper-backend", "rustls-ring", "webtransport"] }

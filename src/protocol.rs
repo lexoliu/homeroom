@@ -19,6 +19,15 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// WebTransport endpoint path served by `homeroom-host`.
 pub const WEBTRANSPORT_PATH: &str = "/homeroom/v1";
 
+/// WebTransport application subprotocol negotiated via `wt-available-protocols` / `wt-protocol`.
+pub const WEBTRANSPORT_SUBPROTOCOL: &str = "homeroom-v1";
+
+/// Default UDP port on which `homeroom-host` serves HTTP/3 WebTransport over Tailscale.
+///
+/// Port 4433 avoids requiring privileged port binding on macOS while remaining
+/// reachable directly over the tailnet (`https://<magicdns>:4433/homeroom/v1`).
+pub const DEFAULT_WEBTRANSPORT_PORT: u16 = 4433;
+
 /// Conservative maximum payload size for a single WebTransport datagram.
 ///
 /// Tailscale WireGuard defaults to a 1280-byte MTU; subtracting IPv4/IPv6, UDP,

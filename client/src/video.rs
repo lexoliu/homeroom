@@ -186,6 +186,26 @@ impl ClientVideoPresenter {
     }
 }
 
+/// `Send` output channel returned by [`RemoteDesktopSource::new`] so the
+/// thread-local [`ClientVideoPresenter`] (whose GPU texture cache is `!Send`)
+/// can be constructed directly on the dedicated decode thread.
+#[derive(Debug)]
+pub struct ClientVideoOutput {
+    output_rx: Receiver<FrameOutput>,
+}
+
+impl ClientVideoOutput {
+    /// Materializes the single-owner [`ClientVideoPresenter`] on the decode thread.
+    #[must_use]
+    pub fn into_presenter(self) -> ClientVideoPresenter {
+        ClientVideoPresenter {
+            output_rx: self.output_rx,
+            output: None,
+            uploader: DecodedFrameUploader::new(),
+        }
+    }
+}
+
 /// WaterUI [`ExternalFrameSource`] feeding the remote desktop layer.
 #[derive(Debug)]
 pub struct RemoteDesktopSource {
@@ -194,18 +214,11 @@ pub struct RemoteDesktopSource {
 }
 
 impl RemoteDesktopSource {
-    /// Creates a matched `(source, presenter)` pair for one remote desktop view.
+    /// Creates a matched `(source, output)` pair for one remote desktop view.
     #[must_use]
-    pub fn new(hdr_pq: bool) -> (Self, ClientVideoPresenter) {
+    pub fn new(hdr_pq: bool) -> (Self, ClientVideoOutput) {
         let (output_tx, output_rx) = mpsc::channel();
-        (
-            Self { output_tx, hdr_pq },
-            ClientVideoPresenter {
-                output_rx,
-                output: None,
-                uploader: DecodedFrameUploader::new(),
-            },
-        )
+        (Self { output_tx, hdr_pq }, ClientVideoOutput { output_rx })
     }
 }
 

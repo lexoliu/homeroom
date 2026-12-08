@@ -11,7 +11,11 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
+async-channel.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 homeroom = { workspace = true, features = ["clipboard"] }
+http-kit.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -19,4 +23,10 @@ waterkit-codec = { workspace = true, features = ["gpu"] }
 waterkit-fs.workspace = true
 waterkit-passkey.workspace = true
 waterkit-video-core.workspace = true
-waterui = { workspace = true, features = ["gpu", "text-field"] }
+waterui = { workspace = true, features = ["gpu", "text-field", "toggle"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zenwave = { workspace = true, features = ["std", "hyper-backend", "rustls-ring", "webtransport"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zenwave = { workspace = true, features = ["webtransport"] }

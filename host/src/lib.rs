@@ -1,10 +1,17 @@
 //! Home Room host: a macOS window showing how an iPad client reaches this Mac
-//! over Tailscale.
+//! over Tailscale and hosting the embedded Skyzen WebTransport endpoint.
 //!
 //! The coordinates come from the Tailscale CLI bundled in
 //! `/Applications/Tailscale.app`; there is no fallback source. When Tailscale is
 //! missing or not connected the window says so in plain text instead.
 
+#[cfg(target_os = "macos")]
+use std::net::{IpAddr, SocketAddr};
+
+#[cfg(target_os = "macos")]
+use homeroom::protocol::{DEFAULT_WEBTRANSPORT_PORT, WEBTRANSPORT_PATH};
+#[cfg(target_os = "macos")]
+use waterkit_fs::WaterFs;
 use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
@@ -15,7 +22,11 @@ pub mod credentials;
 pub mod cursor;
 pub mod input;
 pub mod passkey;
+#[cfg(target_os = "macos")]
+pub mod session_runner;
 pub mod tailscale;
+#[cfg(target_os = "macos")]
+pub mod transport;
 #[cfg(target_os = "macos")]
 pub mod video;
 
@@ -38,34 +49,120 @@ enum HostStatus {
     Unavailable(Str),
 }
 
+#[cfg(target_os = "macos")]
+fn start_host_server(
+    tailnet: TailnetSelf,
+    server_status: Binding<Str>,
+    stop_rx: async_channel::Receiver<()>,
+) {
+    server_status.set(Str::from(
+        "Provisioning Tailscale HTTPS certificate and starting WebTransport…",
+    ));
+    spawn_local(async move {
+        let cert_result = spawn(async move {
+            let dir = WaterFs::documents_dir().map_err(|err| err.to_string())?;
+            let cert_path = dir.join("tailscale-cert.pem");
+            let key_path = dir.join("tailscale-key.pem");
+            let cert = tailscale::provision_tls_cert(&tailnet.dns_name, &cert_path, &key_path)
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>((tailnet, cert))
+        })
+        .await;
+
+        let (tailnet, cert) = match cert_result {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::error!(%error, "failed to provision Tailscale TLS certificate");
+                server_status.set(Str::from(format!("WebTransport unavailable: {error}")));
+                return;
+            }
+        };
+
+        let bind_addr =
+            SocketAddr::new(IpAddr::V4(tailnet.tailnet_ipv4), DEFAULT_WEBTRANSPORT_PORT);
+        let cfg = transport::HostServerConfig::from_tailscale_cert(bind_addr, &cert);
+        let server = match transport::HostWebTransportServer::start(cfg).await {
+            Ok(server) => server,
+            Err(error) => {
+                tracing::error!(%error, %bind_addr, "failed to start Skyzen WebTransport server");
+                server_status.set(Str::from(format!("WebTransport failed to start: {error}")));
+                return;
+            }
+        };
+
+        let port = server.http3_port();
+        server_status.set(Str::from(format!(
+            "Listening on https://{}:{port}{WEBTRANSPORT_PATH}",
+            tailnet.dns_name
+        )));
+
+        let (display_tx, display_rx) = async_channel::bounded(16);
+        spawn_local(session_runner::run_main_thread_display_actor(display_rx)).detach();
+        spawn(session_runner::run_accept_loop(server, display_tx, stop_rx)).detach();
+    })
+    .detach();
+}
+
 /// Runs one `tailscale status` probe off the UI thread and publishes the result.
-fn probe(status: Binding<HostStatus>) {
+fn probe(
+    status: Binding<HostStatus>,
+    #[cfg(target_os = "macos")] server_status: Binding<Str>,
+    #[cfg(target_os = "macos")] server_stop: std::rc::Rc<
+        std::cell::RefCell<Option<async_channel::Sender<()>>>,
+    >,
+) {
     status.set(HostStatus::Checking);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(prev) = server_stop.borrow_mut().take() {
+            let _ = prev.try_send(());
+        }
+        server_status.set(Str::from("Waiting for Tailscale…"));
+    }
     spawn_local(async move {
         let outcome = spawn(async move { tailscale::self_status() }).await;
-        status.set(match outcome {
-            Ok(TailnetSelf {
-                dns_name,
-                tailnet_ipv4,
-            }) => {
-                tracing::info!(%dns_name, %tailnet_ipv4, "tailscale coordinates ready");
-                HostStatus::Ready {
-                    dns_name: Str::from(dns_name.to_string()),
-                    tailnet_ipv4: Str::from(tailnet_ipv4.to_string()),
+        match outcome {
+            Ok(tailnet) => {
+                tracing::info!(
+                    dns_name = %tailnet.dns_name,
+                    tailnet_ipv4 = %tailnet.tailnet_ipv4,
+                    "tailscale coordinates ready"
+                );
+                status.set(HostStatus::Ready {
+                    dns_name: Str::from(tailnet.dns_name.to_string()),
+                    tailnet_ipv4: Str::from(tailnet.tailnet_ipv4.to_string()),
+                });
+                #[cfg(target_os = "macos")]
+                {
+                    let (stop_tx, stop_rx) = async_channel::bounded(1);
+                    *server_stop.borrow_mut() = Some(stop_tx);
+                    start_host_server(tailnet, server_status, stop_rx);
                 }
             }
             Err(error) => {
                 tracing::error!(%error, "tailscale probe failed");
-                HostStatus::Unavailable(Str::from(error.to_string()))
+                status.set(HostStatus::Unavailable(Str::from(error.to_string())));
+                #[cfg(target_os = "macos")]
+                server_status.set(Str::from("WebTransport stopped."));
             }
-        });
+        }
     })
     .detach();
 }
 
 /// The probe outcome, rendered for the user.
-fn status_view(status: &Binding<HostStatus>) -> impl View + use<> {
+fn status_view(
+    status: &Binding<HostStatus>,
+    #[cfg(target_os = "macos")] server_status: &Binding<Str>,
+    #[cfg(target_os = "macos")] server_stop: &std::rc::Rc<
+        std::cell::RefCell<Option<async_channel::Sender<()>>>,
+    >,
+) -> impl View + use<> {
     let retry = status.clone();
+    #[cfg(target_os = "macos")]
+    let retry_server = server_status.clone();
+    #[cfg(target_os = "macos")]
+    let retry_stop = std::rc::Rc::clone(server_stop);
     watch(status.clone(), move |state| match state {
         HostStatus::Checking => AnyView::new(text("Checking Tailscale…")),
         HostStatus::Ready {
@@ -84,10 +181,22 @@ fn status_view(status: &Binding<HostStatus>) -> impl View + use<> {
         ))),
         HostStatus::Unavailable(reason) => {
             let retry = retry.clone();
+            #[cfg(target_os = "macos")]
+            let retry_server = retry_server.clone();
+            #[cfg(target_os = "macos")]
+            let retry_stop = std::rc::Rc::clone(&retry_stop);
             AnyView::new(vstack((
                 text("Tailscale is not ready").bold(true),
                 text(reason),
-                button("Check again").action(move || probe(retry.clone())),
+                button("Check again").action(move || {
+                    probe(
+                        retry.clone(),
+                        #[cfg(target_os = "macos")]
+                        retry_server.clone(),
+                        #[cfg(target_os = "macos")]
+                        std::rc::Rc::clone(&retry_stop),
+                    );
+                }),
             )))
         }
     })
@@ -130,6 +239,9 @@ fn register_passkey(passkey_status: Binding<Str>, account_name: String) {
 #[preview]
 fn main() -> impl View {
     let status = binding(HostStatus::Checking);
+    let server_status = binding(Str::from("WebTransport idle."));
+    #[cfg(target_os = "macos")]
+    let server_stop = std::rc::Rc::new(std::cell::RefCell::new(None));
     let passkey_status = binding(passkey_summary());
     let register_action = {
         let passkey_status = passkey_status.clone();
@@ -145,7 +257,16 @@ fn main() -> impl View {
     let view = vstack((
         text("Home Room").font_size(24),
         Divider,
-        status_view(&status),
+        status_view(
+            &status,
+            #[cfg(target_os = "macos")]
+            &server_status,
+            #[cfg(target_os = "macos")]
+            &server_stop,
+        ),
+        Divider,
+        hstack((text("WebTransport").bold(true), spacer())),
+        text(server_status.clone()),
         Divider,
         hstack((
             text("Passkey").bold(true),
@@ -158,7 +279,13 @@ fn main() -> impl View {
     .padding();
     // Post-mount territory: this builder runs with the local executor
     // installed, so the probe's `spawn_local` schedules immediately.
-    probe(status);
+    probe(
+        status,
+        #[cfg(target_os = "macos")]
+        server_status,
+        #[cfg(target_os = "macos")]
+        server_stop,
+    );
     view
 }
 
