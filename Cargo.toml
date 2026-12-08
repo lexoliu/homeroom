@@ -59,16 +59,128 @@ debug = 1
 debug = false
 opt-level = 2
 
+[patch.crates-io]
+cherenkov = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-cpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-gpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-record = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate-derive = { git = "https://github.com/water-rs/waterui", branch = "main" }
+glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
+hydrolysis = { git = "https://github.com/water-rs/waterui", branch = "main" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
+hydrolysis-style = { git = "https://github.com/water-rs/waterui", branch = "main" }
+shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
+suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
+trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
+vello = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+waterkit-audio = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-codec = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-deeplink = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-fs = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-haptic = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-hotkey = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-location = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-menu = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-permission = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-container = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterui = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-accessibility = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-animation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-apple = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-apple-menu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-macros = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-planner = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-backend-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
+waterui-capture = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-catalog = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
+waterui-chromium = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-cli = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-color = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-contract = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-controls = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-dylib = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-easing = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-form = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-frame-rate = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-git-head = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-graphics = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icon = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-codegen = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-fontawesome7 = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-lucide = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-material-icon = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
+waterui-inspector-app = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-inspector-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-inspector-runtime = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-interaction = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-internal = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-layout = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-locale = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-locale-parser = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-macros = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-map = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
+waterui-markdown = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
+waterui-mcp = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-mcp-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-media = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-meta = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-navigation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
+waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-resources = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-shape = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-signal = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-structural-transition = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
+waterui-testing = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-text = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine-jsc = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine-quickjs = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-schema = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-url = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-video = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
+waterui-watcher-set = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-webview = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-widgets = { git = "https://github.com/water-rs/waterui", branch = "main" }
+wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
+
 [workspace.dependencies]
 homeroom = { path = "." }
-waterui = { git = "https://github.com/water-rs/waterui", branch = "main", default-features = false }
+waterui = { default-features = false , git = "https://github.com/water-rs/waterui", branch = "main" }
 waterkit-automation = { version = "0.3", default-features = false }
-waterkit-clipboard = { version = "0.3", default-features = false }
-waterkit-codec = { version = "0.3", default-features = false }
-waterkit-fs = { version = "0.3", default-features = false }
+waterkit-clipboard = { default-features = false , version = "0.3.0" }
+waterkit-codec = { default-features = false , version = "0.3.0" }
+waterkit-fs = { default-features = false , version = "0.3.0" }
 waterkit-passkey = { version = "0.3", default-features = false }
 waterkit-screen = { version = "0.3", default-features = false, features = ["display-stream"] }
-waterkit-video-core = { version = "0.3", default-features = false }
+waterkit-video-core = { default-features = false , version = "0.3.0" }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
@@ -95,135 +207,7 @@ sha2 = { version = "0.11", default-features = false }
 skyzen = { git = "https://github.com/zen-rs/skyzen", branch = "main", default-features = false }
 zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false }
 
-[patch.crates-io.cherenkov]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.cherenkov-cpu]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.cherenkov-gpu]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.cherenkov-record]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.filtrate]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.filtrate-core]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.filtrate-derive]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.glifo]
-git = "https://github.com/lexoliu/vello"
-branch = "waterui/v0.11"
-
-[patch.crates-io.homedir]
-git = "https://github.com/water-rs/homedir"
-branch = "windows-0.62-signed"
-
-[patch.crates-io.hydrolysis]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.hydrolysis-m3]
-git = "https://github.com/water-rs/hydrolysis-m3"
-branch = "main"
-
-[patch.crates-io.hydrolysis-style]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.shaderloom]
-git = "https://github.com/water-rs/shaderloom"
-branch = "main"
-
-[patch.crates-io.suiteki]
-git = "https://github.com/water-rs/suiteki"
-branch = "main"
-
-[patch.crates-io.trybuild]
-git = "https://github.com/lexoliu/trybuild"
-branch = "normalize-git-checkouts"
-
-[patch.crates-io.vello]
-git = "https://github.com/lexoliu/vello"
-branch = "waterui/v0.11"
-
-[patch.crates-io.vello_common]
-git = "https://github.com/lexoliu/vello"
-branch = "waterui/v0.11"
-
-[patch.crates-io.vello_gpu]
-git = "https://github.com/lexoliu/vello"
-branch = "waterui/v0.11"
-
-[patch.crates-io.vello_gpu_shaders]
-git = "https://github.com/lexoliu/vello"
-branch = "waterui/v0.11"
-
-[patch.crates-io.waterkit-audio]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
 [patch.crates-io.waterkit-automation]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-build]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-camera]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-clipboard]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-codec]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-core]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-deeplink]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-dialog]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-fs]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-haptic]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-hotkey]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-location]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-menu]
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
@@ -231,318 +215,6 @@ branch = "main"
 git = "https://github.com/water-rs/waterkit"
 branch = "main"
 
-[patch.crates-io.waterkit-permission]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
 [patch.crates-io.waterkit-screen]
 git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video-container]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video-core]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video-player]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video-processing]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterkit-video-streaming]
-git = "https://github.com/water-rs/waterkit"
-branch = "main"
-
-[patch.crates-io.waterui]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-accessibility]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-animation]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-apple]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-apple-menu]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-assets]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-assets-core]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-assets-macros]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-assets-planner]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-backend-core]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-barcode]
-git = "https://github.com/water-rs/barcode"
-branch = "main"
-
-[patch.crates-io.waterui-capture]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-catalog]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-chart]
-git = "https://github.com/water-rs/chart"
-branch = "main"
-
-[patch.crates-io.waterui-chromium]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-cli]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-color]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-contract]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-controls]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-core]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-dylib]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-easing]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-form]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-frame-rate]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-git-head]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-graphics]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-icon]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-icons-codegen]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-icons-fontawesome7]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-icons-lucide]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-icons-material-icon]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-image]
-git = "https://github.com/water-rs/image"
-branch = "main"
-
-[patch.crates-io.waterui-inspector-app]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-inspector-protocol]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-inspector-runtime]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-interaction]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-internal]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-layout]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-locale]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-locale-parser]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-macros]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-map]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-map-gpu]
-git = "https://github.com/water-rs/map-gpu"
-branch = "main"
-
-[patch.crates-io.waterui-markdown]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-math]
-git = "https://github.com/water-rs/math"
-branch = "main"
-
-[patch.crates-io.waterui-mcp]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-mcp-protocol]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-media]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-meta]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-navigation]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-particle]
-git = "https://github.com/water-rs/particle"
-branch = "main"
-
-[patch.crates-io.waterui-preview-protocol]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-resources]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-shape]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-signal]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-structural-transition]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-svg]
-git = "https://github.com/water-rs/svg"
-branch = "main"
-
-[patch.crates-io.waterui-testing]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-text]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-ts]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-ts-engine]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-ts-engine-jsc]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-ts-engine-quickjs]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-ts-schema]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-url]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-video]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-video-gpu]
-git = "https://github.com/water-rs/video-gpu"
-branch = "main"
-
-[patch.crates-io.waterui-watcher-set]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-webview]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.waterui-widgets]
-git = "https://github.com/water-rs/waterui"
-branch = "main"
-
-[patch.crates-io.wgpu-external-frame]
-git = "https://github.com/water-rs/wgpu-external-frame"
 branch = "main"
