@@ -4,7 +4,8 @@
 use homeroom::protocol::{AppliedInput, GesturePhase, InputEvent, PointerButton};
 
 /// Bounding rectangle of the target virtual display in macOS global display
-/// coordinates (points, top-left origin of the primary display).
+/// coordinates (points, top-left origin of the primary display) paired with the
+/// encoded stream pixel dimensions sent by the client.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayBounds {
     /// Global X origin of the virtual display in points.
@@ -15,17 +16,20 @@ pub struct DisplayBounds {
     pub width_pt: f64,
     /// Virtual display height in points.
     pub height_pt: f64,
-    /// Backing scale factor (`pixel_width / width_pt`).
-    pub scale_factor: f64,
+    /// Encoded client video width in pixels (the coordinate range of inbound `x_px`).
+    pub stream_width_px: f64,
+    /// Encoded client video height in pixels (the coordinate range of inbound `y_px`).
+    pub stream_height_px: f64,
 }
 
 impl DisplayBounds {
     /// Converts client pixel coordinates into clamped global macOS display points.
     #[must_use]
     pub fn client_px_to_global_pt(&self, x_px: f32, y_px: f32) -> (f64, f64) {
-        let scale = self.scale_factor.max(1.0);
-        let local_x = (f64::from(x_px) / scale).clamp(0.0, (self.width_pt - 1.0).max(0.0));
-        let local_y = (f64::from(y_px) / scale).clamp(0.0, (self.height_pt - 1.0).max(0.0));
+        let scale_x = (self.stream_width_px / self.width_pt.max(1.0)).max(f64::EPSILON);
+        let scale_y = (self.stream_height_px / self.height_pt.max(1.0)).max(f64::EPSILON);
+        let local_x = (f64::from(x_px) / scale_x).clamp(0.0, (self.width_pt - 1.0).max(0.0));
+        let local_y = (f64::from(y_px) / scale_y).clamp(0.0, (self.height_pt - 1.0).max(0.0));
         (self.origin_x + local_x, self.origin_y + local_y)
     }
 
@@ -49,11 +53,12 @@ impl DisplayBounds {
         {
             return None;
         }
-        let scale = self.scale_factor.max(1.0);
+        let scale_x = (self.stream_width_px / self.width_pt.max(1.0)).max(f64::EPSILON);
+        let scale_y = (self.stream_height_px / self.height_pt.max(1.0)).max(f64::EPSILON);
         #[allow(clippy::cast_possible_truncation)]
-        let px_x = ((x - self.origin_x) * scale) as f32;
+        let px_x = ((x - self.origin_x) * scale_x) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let px_y = ((y - self.origin_y) * scale) as f32;
+        let px_y = ((y - self.origin_y) * scale_y) as f32;
         Some((px_x, px_y))
     }
 }
@@ -101,9 +106,12 @@ impl PointerState {
         if let Some((ax, ay)) = absolute_pos {
             (self.x_pt, self.y_pt) = self.bounds.client_px_to_global_pt(ax, ay);
         } else if relative_delta_px != (0.0, 0.0) {
-            let scale = self.bounds.scale_factor.max(1.0);
-            let nx = self.x_pt + f64::from(relative_delta_px.0) / scale;
-            let ny = self.y_pt + f64::from(relative_delta_px.1) / scale;
+            let scale_x =
+                (self.bounds.stream_width_px / self.bounds.width_pt.max(1.0)).max(f64::EPSILON);
+            let scale_y =
+                (self.bounds.stream_height_px / self.bounds.height_pt.max(1.0)).max(f64::EPSILON);
+            let nx = self.x_pt + f64::from(relative_delta_px.0) / scale_x;
+            let ny = self.y_pt + f64::from(relative_delta_px.1) / scale_y;
             (self.x_pt, self.y_pt) = self.bounds.clamp_global_pt(nx, ny);
         }
         if (self.x_pt - prev.0).abs() > f64::EPSILON || (self.y_pt - prev.1).abs() > f64::EPSILON {
@@ -445,7 +453,8 @@ mod tests {
             origin_y: 0.0,
             width_pt: 1376.0,
             height_pt: 1032.0,
-            scale_factor: 2.0,
+            stream_width_px: 2752.0,
+            stream_height_px: 2064.0,
         };
         let mut state = PointerState::new(bounds);
         // Move far left/up: must clamp to virtual display origin, never leak onto primary display.
@@ -457,5 +466,26 @@ mod tests {
             .apply_motion((0.0, 0.0), Some((2752.0, 2064.0)))
             .unwrap();
         assert_eq!(pos2, (1920.0 + 1375.0, 1031.0));
+    }
+
+    #[test]
+    fn pointer_mapping_stays_accurate_when_display_points_differ_from_nominal_scale() {
+        // Virtual display running at 3024x1572 pt while stream is 3024x1572 px (effective 1x ratio).
+        let bounds = DisplayBounds {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 3024.0,
+            height_pt: 1572.0,
+            stream_width_px: 3024.0,
+            stream_height_px: 1572.0,
+        };
+        assert_eq!(
+            bounds.client_px_to_global_pt(1512.0, 786.0),
+            (1512.0, 786.0)
+        );
+        assert_eq!(
+            bounds.global_pt_to_client_px(1512.0, 786.0),
+            Some((1512.0, 786.0))
+        );
     }
 }

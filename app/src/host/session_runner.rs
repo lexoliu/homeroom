@@ -82,14 +82,86 @@ impl std::fmt::Debug for MainThreadDisplayCommand {
     }
 }
 
-fn display_bounds(display: &VirtualDisplay) -> DisplayBounds {
+fn display_bounds(display: &VirtualDisplay, mode: DisplayMode) -> DisplayBounds {
     let rect = display.bounds();
     DisplayBounds {
         origin_x: rect.x(),
         origin_y: rect.y(),
         width_pt: rect.width(),
         height_pt: rect.height(),
-        scale_factor: f64::from(display.scale().factor()),
+        stream_width_px: f64::from(mode.pixel_width),
+        stream_height_px: f64::from(mode.pixel_height),
+    }
+}
+
+/// Switches `display_id` to the exact macOS display mode matching `mode`'s
+/// logical point size and backing pixel size when macOS's `CGVirtualDisplay`
+/// defaulted to a 2x-larger scaled HiDPI mode (which makes UI half-size).
+fn select_matching_display_mode(display_id: u32, mode: DisplayMode) {
+    use objc2_core_graphics::{
+        CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayMode,
+        CGDisplaySetDisplayMode, CGError,
+    };
+
+    let scale = if mode.scale_factor >= 1.5 {
+        2usize
+    } else {
+        1usize
+    };
+    let target_w_px = mode.pixel_width as usize;
+    let target_h_px = mode.pixel_height as usize;
+    let target_w_pt = target_w_px.div_ceil(scale);
+    let target_h_pt = target_h_px.div_ceil(scale);
+
+    if let Some(current) = CGDisplayCopyDisplayMode(display_id)
+        && CGDisplayMode::width(Some(&current)) == target_w_pt
+        && CGDisplayMode::height(Some(&current)) == target_h_pt
+        && CGDisplayMode::pixel_width(Some(&current)) == target_w_px
+        && CGDisplayMode::pixel_height(Some(&current)) == target_h_px
+    {
+        return;
+    }
+
+    // SAFETY: `options` is `None`; CoreGraphics returns a CFArray of `CGDisplayMode` objects.
+    let Some(modes) = (unsafe { CGDisplayCopyAllDisplayModes(display_id, None) }) else {
+        return;
+    };
+    let count = modes.count();
+    let mut exact_match: Option<*const CGDisplayMode> = None;
+    for idx in 0..count {
+        // SAFETY: `idx < count` and CoreGraphics populates this array with `CGDisplayModeRef`s.
+        let raw = unsafe { modes.value_at_index(idx) }.cast::<CGDisplayMode>();
+        if raw.is_null() {
+            continue;
+        }
+        // SAFETY: `raw` is a valid non-null `CGDisplayMode` owned by `modes` for this loop.
+        let candidate = unsafe { &*raw };
+        if CGDisplayMode::width(Some(candidate)) == target_w_pt
+            && CGDisplayMode::height(Some(candidate)) == target_h_pt
+            && CGDisplayMode::pixel_width(Some(candidate)) == target_w_px
+            && CGDisplayMode::pixel_height(Some(candidate)) == target_h_px
+        {
+            exact_match = Some(raw);
+            break;
+        }
+    }
+
+    if let Some(raw) = exact_match {
+        // SAFETY: `raw` points to a valid `CGDisplayMode` kept alive by `modes`.
+        let matched = unsafe { &*raw };
+        // SAFETY: `options` is `None`.
+        let status = unsafe { CGDisplaySetDisplayMode(display_id, Some(matched), None) };
+        if status != CGError::Success {
+            tracing::warn!(
+                ?status,
+                display_id,
+                target_w_pt,
+                target_h_pt,
+                target_w_px,
+                target_h_px,
+                "failed to select exact HiDPI display mode"
+            );
+        }
     }
 }
 
@@ -216,13 +288,14 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                             .map_err(|err| err.to_string())?;
                     let display =
                         VirtualDisplay::new(&vcfg, &mut display_host).map_err(|e| e.to_string())?;
+                    select_matching_display_mode(display.id(), mode);
                     let guard = MainDisplayGuard::promote(&display);
                     let scfg = display_mode_to_stream_config(mode).map_err(|e| e.to_string())?;
                     let mut stream = DisplayStream::new(display.id(), scfg)
                         .await
                         .map_err(|e| e.to_string())?;
                     stream.resume().await.map_err(|e| e.to_string())?;
-                    let bounds = display_bounds(&display);
+                    let bounds = display_bounds(&display, mode);
                     let frames: FrameStream = Box::pin(stream.frames());
                     Ok::<_, String>((display, stream, guard, bounds, frames))
                 }
@@ -261,9 +334,10 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                                 if let (Some(display), Some(stream)) =
                                     (active_display.as_ref(), active_stream.as_mut())
                                 {
+                                    select_matching_display_mode(display.id(), mode);
                                     match stream.update_config(scfg).await {
                                         Ok(()) => {
-                                            let bounds = display_bounds(display);
+                                            let bounds = display_bounds(display, mode);
                                             let frames: FrameStream = Box::pin(stream.frames());
                                             Ok((bounds, frames))
                                         }
@@ -285,6 +359,7 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                                     .map_err(|err| err.to_string())?;
                                     let display = VirtualDisplay::new(&vcfg, &mut display_host)
                                         .map_err(|e| e.to_string())?;
+                                    select_matching_display_mode(display.id(), mode);
                                     if let Some(guard) = main_display_guard.as_mut() {
                                         guard.retarget(&display);
                                     } else {
@@ -294,7 +369,7 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                                         .await
                                         .map_err(|e| e.to_string())?;
                                     stream.resume().await.map_err(|e| e.to_string())?;
-                                    let bounds = display_bounds(&display);
+                                    let bounds = display_bounds(&display, mode);
                                     let frames: FrameStream = Box::pin(stream.frames());
                                     active_display = Some(display);
                                     active_stream = Some(stream);

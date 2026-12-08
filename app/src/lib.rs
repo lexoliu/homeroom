@@ -21,10 +21,13 @@ use serde::{Deserialize, Serialize};
 use waterkit_fs::{FsError, WaterFs};
 use waterui::app::{App, Windows};
 use waterui::component::text_field::KeyboardType;
+use waterui::navigation::{
+    NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement, NavigationView,
+};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::task::spawn_local;
-use waterui::window::Window;
+use waterui::window::{Window, WindowState};
 
 use crate::client::device_key::pair_with_host;
 use crate::client::discovery::{
@@ -818,6 +821,7 @@ fn connected_view(
     handle: ActiveClientHandle,
     source: Rc<RefCell<Option<RemoteDesktopSource>>>,
     controller: ClientController,
+    window_state: Binding<WindowState>,
 ) -> impl View {
     let disconnect_handle = handle.clone();
     let resize_controller = controller.clone();
@@ -826,6 +830,16 @@ fn connected_view(
         disconnect_handle.disconnect();
         disconnect_controller.screen.set(ClientScreenState::Devices);
         disconnect_controller.refresh_device_reachability();
+    };
+
+    let toggle_window_state = window_state.clone();
+    let toggle_fullscreen = move || {
+        let next = if toggle_window_state.snapshot() == WindowState::Fullscreen {
+            WindowState::Normal
+        } else {
+            WindowState::Fullscreen
+        };
+        toggle_window_state.set(next);
     };
 
     let input_handle = handle;
@@ -850,22 +864,38 @@ fn connected_view(
     );
 
     let mode_badge = if hdr_pq { "HDR" } else { "SDR" };
+    let show_toolbar = window_state
+        .map(|state| state != WindowState::Fullscreen)
+        .computed();
 
-    vstack((
-        hstack((
-            status_dot(color_ready()),
-            text(display_name).bold(true),
-            text(mode_badge).caption().foreground(color_offline()),
-            spacer(),
-            button("Disconnect")
-                .bordered()
-                .size(ControlSize::Small)
-                .action(disconnect),
-        ))
-        .padding(),
-        Divider,
-        desktop,
-    ))
+    NavigationView::new(display_name, desktop)
+        .navigation_subtitle(mode_badge)
+        .navigation_bar_visibility(show_toolbar)
+        .navigation_toolbar(
+            NavigationToolbar::default()
+                .item(NavigationToolbarItem::new(
+                    NavigationToolbarPlacement::Status,
+                    hstack((
+                        status_dot(color_ready()),
+                        text(mode_badge).caption().foreground(color_offline()),
+                    ))
+                    .spacing(6.0),
+                ))
+                .item(NavigationToolbarItem::new(
+                    NavigationToolbarPlacement::TopBarTrailing,
+                    hstack((
+                        button("Full Screen")
+                            .borderless()
+                            .size(ControlSize::Small)
+                            .action(toggle_fullscreen),
+                        button("Disconnect")
+                            .borderless()
+                            .size(ControlSize::Small)
+                            .action(disconnect),
+                    ))
+                    .spacing(8.0),
+                )),
+        )
 }
 
 #[cfg(target_os = "macos")]
@@ -1172,13 +1202,16 @@ mod macos_host_ui {
                 (color_warning(), "This Mac · Setup")
             };
             let open_host = host.clone();
-            AnyView::new(hstack((
-                status_dot(dot_color),
-                button(label)
-                    .bordered()
-                    .size(ControlSize::Small)
-                    .action(move || open_host.sheet_open.set(true)),
-            )))
+            AnyView::new(
+                hstack((
+                    status_dot(dot_color),
+                    button(label)
+                        .borderless()
+                        .size(ControlSize::Small)
+                        .action(move || open_host.sheet_open.set(true)),
+                ))
+                .spacing(6.0),
+            )
         })
     }
 
@@ -1479,6 +1512,10 @@ mod macos_host_ui {
 
 #[preview]
 fn main() -> impl View {
+    root_view(binding(WindowState::Normal))
+}
+
+fn root_view(window_state: Binding<WindowState>) -> impl View {
     let settings = load_settings();
     let controller = ClientController::new(settings);
     controller.refresh_device_reachability();
@@ -1504,57 +1541,60 @@ fn main() -> impl View {
     let content = watch(screen, move |state| match state {
         ClientScreenState::Devices => {
             let add_c = controller.clone();
-            #[cfg(target_os = "macos")]
-            let header = hstack((
-                text("Home Room").title().bold(true),
-                spacer(),
-                macos_host_ui::this_mac_pill(host_controller.clone()),
-                button("Add Mac")
-                    .bordered()
-                    .size(ControlSize::Small)
-                    .action(move || {
-                        add_c.manual_error.set(None);
-                        add_c.add_sheet_open.set(true);
-                    }),
-            ));
-            #[cfg(not(target_os = "macos"))]
-            let header = hstack((
-                text("Home Room").title().bold(true),
-                spacer(),
-                button("Add Mac")
-                    .bordered()
-                    .size(ControlSize::Small)
-                    .action(move || {
-                        add_c.manual_error.set(None);
-                        add_c.add_sheet_open.set(true);
-                    }),
-            ));
+            let add_button = button("Add Mac")
+                .borderless()
+                .size(ControlSize::Small)
+                .action(move || {
+                    add_c.manual_error.set(None);
+                    add_c.add_sheet_open.set(true);
+                });
 
             #[cfg(target_os = "macos")]
             let footer = AnyView::new(macos_host_ui::setup_callout(host_controller.clone()));
             #[cfg(not(target_os = "macos"))]
             let footer = AnyView::new(());
 
-            AnyView::new(
-                VStack::new(
-                    HorizontalAlignment::Leading,
-                    12.0,
-                    (
-                        header,
-                        Divider,
-                        device_list_body(controller.clone()),
-                        spacer(),
-                        footer,
-                    ),
-                )
-                .padding(),
+            let body = VStack::new(
+                HorizontalAlignment::Leading,
+                12.0,
+                (device_list_body(controller.clone()), spacer(), footer),
             )
+            .padding();
+
+            #[cfg(target_os = "macos")]
+            let nav = NavigationView::new("Home Room", body).navigation_toolbar(
+                NavigationToolbar::default()
+                    .item(NavigationToolbarItem::new(
+                        NavigationToolbarPlacement::Status,
+                        macos_host_ui::this_mac_pill(host_controller.clone()),
+                    ))
+                    .item(NavigationToolbarItem::new(
+                        NavigationToolbarPlacement::PrimaryAction,
+                        add_button,
+                    )),
+            );
+
+            #[cfg(not(target_os = "macos"))]
+            let nav = NavigationView::new("Home Room", body).navigation_toolbar(
+                NavigationToolbar::default().item(NavigationToolbarItem::new(
+                    NavigationToolbarPlacement::PrimaryAction,
+                    add_button,
+                )),
+            );
+
+            AnyView::new(nav)
         }
         ClientScreenState::Connecting {
             display_name,
             dns_name,
             ..
-        } => AnyView::new(connecting_view(display_name, dns_name, controller.clone())),
+        } => AnyView::new(
+            NavigationView::new(
+                display_name.clone(),
+                connecting_view(display_name, dns_name.clone(), controller.clone()),
+            )
+            .navigation_subtitle(dns_name),
+        ),
         ClientScreenState::Connected {
             display_name,
             hdr_pq,
@@ -1567,6 +1607,7 @@ fn main() -> impl View {
             handle,
             source,
             controller.clone(),
+            window_state.clone(),
         )),
     })
     .sheet(Sheet::new(&add_sheet_binding, move || {
@@ -1586,5 +1627,10 @@ fn main() -> impl View {
 
 /// WaterUI entry point: unified Home Room window.
 pub fn app(env: Environment) -> App<impl Windows> {
-    App::new(env).window(Window::new("Home Room", main))
+    let window_state = binding(WindowState::Normal);
+    let content_window_state = window_state.clone();
+    App::new(env).window(
+        Window::new("Home Room", move || root_view(content_window_state.clone()))
+            .state(&window_state),
+    )
 }

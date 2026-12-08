@@ -6772,6 +6772,7 @@ dependencies = [
  "waterui-locale",
  "waterui-macros",
  "waterui-meta",
+ "waterui-navigation",
  "waterui-resources",
  "waterui-shape",
  "waterui-signal",
@@ -6959,6 +6960,7 @@ dependencies = [
  "waterui-locale",
  "waterui-macros",
  "waterui-meta",
+ "waterui-navigation",
  "waterui-shape",
  "waterui-signal",
  "waterui-structural-transition",
@@ -7030,6 +7032,23 @@ dependencies = [
 name = "waterui-meta"
 version = "0.5.1"
 source = "git+https://github.com/water-rs/waterui?branch=main#0ba2b90401f0f2c365eb47c0961f719e33063bf2"
+
+[[package]]
+name = "waterui-navigation"
+version = "0.5.1"
+source = "git+https://github.com/water-rs/waterui?branch=main#0ba2b90401f0f2c365eb47c0961f719e33063bf2"
+dependencies = [
+ "nami",
+ "waterui-controls",
+ "waterui-core",
+ "waterui-graphics",
+ "waterui-interaction",
+ "waterui-signal",
+ "waterui-structural-transition",
+ "waterui-text",
+ "waterui-url",
+ "waterui-watcher-set",
+]
 
 [[package]]
 name = "waterui-resources"
@@ -8450,11 +8469,6 @@ source = "git+https://github.com/water-rs/waterui?branch=main#0ba2b90401f0f2c365
 
 [[patch.unused]]
 name = "waterui-media"
-version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=main#0ba2b90401f0f2c365eb47c0961f719e33063bf2"
-
-[[patch.unused]]
-name = "waterui-navigation"
 version = "0.5.1"
 source = "git+https://github.com/water-rs/waterui?branch=main#0ba2b90401f0f2c365eb47c0961f719e33063bf2"
 

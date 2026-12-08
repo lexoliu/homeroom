@@ -420,7 +420,8 @@ impl HostDisplayPipeline {
             origin_y: rect.y(),
             width_pt: rect.width(),
             height_pt: rect.height(),
-            scale_factor: f64::from(self.display.scale().factor()),
+            stream_width_px: f64::from(self.mode.pixel_width),
+            stream_height_px: f64::from(self.mode.pixel_height),
         }
     }
 
