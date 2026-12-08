@@ -292,7 +292,10 @@ async fn serve_one_session(
             host_nonce,
             leaf_cert_sha256,
             rate_control: rate_cfg,
-            fec: FecConfig::default(),
+            fec: FecConfig {
+                parity_ratio_bps: rate_cfg.min_fec_bps,
+                ..FecConfig::default()
+            },
         },
     ) {
         Ok(session) => session,
@@ -461,7 +464,13 @@ async fn serve_one_session(
                         }
                     }
                     PipelineEvent::VideoFrame { pts_us, is_keyframe, data } => {
-                        if host.send_video_frame(pts_us, is_keyframe, is_keyframe, &data).await.is_err() {
+                        if host
+                            .send_video_frame_paced(pts_us, is_keyframe, is_keyframe, &data, |gap| async move {
+                                async_io::Timer::after(gap).await;
+                            })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         let _ = display_tx.try_send(MainThreadDisplayCommand::SampleCursor {
@@ -631,11 +640,18 @@ async fn run_encode_worker(
                                 Duration::from_secs_f64(pkt.pts.as_secs_f64())
                             };
                             let pts_us = u32::try_from(pts.as_micros()).unwrap_or(u32::MAX);
-                            let _ = ev_tx.try_send(PipelineEvent::VideoFrame {
-                                pts_us,
-                                is_keyframe: pkt.is_keyframe,
-                                data: pkt.data,
-                            });
+                            if ev_tx
+                                .try_send(PipelineEvent::VideoFrame {
+                                    pts_us,
+                                    is_keyframe: pkt.is_keyframe,
+                                    data: pkt.data,
+                                })
+                                .is_err()
+                            {
+                                // Dropping a P-frame in an endless-GOP stream breaks
+                                // downstream references; request an IDR on the next frame.
+                                force_keyframe = true;
+                            }
                         }
                     }
                     Err(err) => tracing::warn!(%err, "failed to encode captured pixel buffer"),

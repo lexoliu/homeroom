@@ -37,12 +37,27 @@ use crate::client::video::{RemoteDesktopSource, remote_desktop_view};
 /// Settings file stored in the app-private data directory.
 const SETTINGS_FILE: &str = "homeroom.json";
 
-/// Default requested display geometry (13" iPad Pro HiDPI 60 Hz) before the
-/// first `SurfaceInputEvent::Resize` reports the exact window size.
+/// Default requested display geometry before the client has observed and
+/// persisted its actual window viewport size.
+#[cfg(target_os = "macos")]
+const DEFAULT_CLIENT_WIDTH_PX: u32 = 1920;
+#[cfg(target_os = "macos")]
+const DEFAULT_CLIENT_HEIGHT_PX: u32 = 1200;
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_CLIENT_WIDTH_PX: u32 = 2752;
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_CLIENT_HEIGHT_PX: u32 = 2064;
 const DEFAULT_CLIENT_SCALE: f32 = 2.0;
 const DEFAULT_CLIENT_REFRESH_HZ: u16 = 60;
+
+/// Last observed remote-desktop viewport dimensions persisted so subsequent
+/// sessions open at the exact right resolution without a startup resize.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct SavedDisplay {
+    pixel_width: u32,
+    pixel_height: u32,
+    scale_factor: f32,
+}
 
 /// Status dot RGB colors matching macOS semantic system tones.
 fn color_ready() -> Color {
@@ -84,6 +99,9 @@ struct AppSettings {
     /// Whether this Mac accepts incoming remote desktop connections.
     #[serde(default = "default_true")]
     sharing_enabled: bool,
+    /// Last observed viewport geometry for avoiding a redundant reconfigure on connect.
+    #[serde(default)]
+    last_display: Option<SavedDisplay>,
 }
 
 impl Default for AppSettings {
@@ -94,6 +112,7 @@ impl Default for AppSettings {
             saved_hosts: Vec::new(),
             hdr_pq: true,
             sharing_enabled: true,
+            last_display: None,
         }
     }
 }
@@ -275,10 +294,18 @@ impl ClientController {
             dns_name: dns_label,
         });
 
+        let (pixel_width, pixel_height, scale_factor) = self.settings.borrow().last_display.map_or(
+            (
+                DEFAULT_CLIENT_WIDTH_PX,
+                DEFAULT_CLIENT_HEIGHT_PX,
+                DEFAULT_CLIENT_SCALE,
+            ),
+            |saved| (saved.pixel_width, saved.pixel_height, saved.scale_factor),
+        );
         let requested = DisplayMode {
-            pixel_width: DEFAULT_CLIENT_WIDTH_PX,
-            pixel_height: DEFAULT_CLIENT_HEIGHT_PX,
-            scale_factor: DEFAULT_CLIENT_SCALE,
+            pixel_width,
+            pixel_height,
+            scale_factor,
             refresh_hz: DEFAULT_CLIENT_REFRESH_HZ,
             hdr_pq,
         };
@@ -770,6 +797,7 @@ fn connected_view(
     controller: ClientController,
 ) -> impl View {
     let disconnect_handle = handle.clone();
+    let resize_controller = controller.clone();
     let disconnect_controller = controller;
     let disconnect = move || {
         disconnect_handle.disconnect();
@@ -782,7 +810,18 @@ fn connected_view(
         || AnyView::new(text("Remote display active.")),
         |video_source| {
             AnyView::new(remote_desktop_view(video_source, hdr_pq, move |ev| {
-                input_handle.handle_surface_input(ev);
+                if let Some(updated) = input_handle.handle_surface_input(ev) {
+                    let saved = SavedDisplay {
+                        pixel_width: updated.pixel_width,
+                        pixel_height: updated.pixel_height,
+                        scale_factor: updated.scale_factor,
+                    };
+                    let changed = resize_controller.settings.borrow().last_display != Some(saved);
+                    if changed {
+                        resize_controller.settings.borrow_mut().last_display = Some(saved);
+                        resize_controller.persist();
+                    }
+                }
             }))
         },
     );

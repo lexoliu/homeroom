@@ -420,6 +420,29 @@ impl<T: SessionTransport> HostSession<T> {
         is_ltr_ref: bool,
         encoded_bytes: &[u8],
     ) -> Result<(u32, usize), SessionError> {
+        self.send_video_frame_paced(pts_us, is_keyframe, is_ltr_ref, encoded_bytes, |_| async {})
+            .await
+    }
+
+    /// Shards one encoded HEVC frame with adaptive Reed-Solomon FEC and
+    /// transmits datagrams in micro-paced bursts using [`crate::rate_control::MicroPacer`]
+    /// so large keyframes do not overflow Wi-Fi / UDP send buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if FEC encoding or datagram transmission fails.
+    pub async fn send_video_frame_paced<F, Fut>(
+        &mut self,
+        pts_us: u32,
+        is_keyframe: bool,
+        is_ltr_ref: bool,
+        encoded_bytes: &[u8],
+        mut sleep: F,
+    ) -> Result<(u32, usize), SessionError>
+    where
+        F: FnMut(core::time::Duration) -> Fut,
+        Fut: core::future::Future<Output = ()>,
+    {
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let frame_id = self.next_frame_id;
         let mut flags = VideoShardFlags::empty();
@@ -438,9 +461,19 @@ impl<T: SessionTransport> HostSession<T> {
             &mut self.shard_slab,
         )?;
         let count = self.shard_slab.len();
+        let pacer = crate::rate_control::MicroPacer::default();
+        let frame_interval = core::time::Duration::from_nanos(
+            1_000_000_000 / u64::from(self.config.rate_control.frame_rate_hz.max(1)),
+        );
+        let (burst, gap) = pacer.schedule(count, frame_interval);
+        let burst = burst.max(1);
+
         for idx in 0..count {
             if let Some(dgram) = self.shard_slab.get(idx) {
                 self.transport.send_datagram(dgram).await?;
+            }
+            if !gap.is_zero() && (idx + 1) % burst == 0 && idx + 1 < count {
+                sleep(gap).await;
             }
         }
         Ok((frame_id, count))

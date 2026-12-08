@@ -4,6 +4,7 @@
 //! and surface input transmission.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,9 +50,23 @@ const CURSOR_ASSET_CAPACITY: usize = 16;
 /// thread so momentary GPU stalls drop stale frames instead of growing latency.
 const DECODE_QUEUE_CAPACITY: usize = 8;
 
+/// Maximum frames buffered on the decode thread while waiting for an incoming
+/// `CodecConfig` on the reliable control stream.
+const PRE_CONFIG_FRAME_BUFFER: usize = 4;
+
+/// Minimum interval between client-initiated recovery keyframe requests.
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Settle delay before sending `DisplayConfigUpdate` to the host so window
+/// mounting and live edge-dragging never spam virtual display teardowns.
+const RESIZE_DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
+
 /// Commands delivered from the async network loop to the dedicated single-owner
 /// hardware video decode & Metal presentation thread.
 enum VideoDecodeCommand {
+    /// Wake up immediately after `RemoteDesktopSource::start` attaches a GPU
+    /// `FrameOutput` so any already-decoded first keyframe presents at once.
+    FlushOutput,
     Configure {
         codec_epoch: u16,
         display: DisplayMode,
@@ -92,26 +107,38 @@ pub struct ActiveClientHandle {
     session: WebTransportSession,
     encoder: Rc<RefCell<ClientInputEncoder>>,
     input_tx: Sender<InputDatagram>,
-    control_tx: Sender<ControlMessage>,
+    resize_tx: Sender<DisplayMode>,
+    resize_drain: Receiver<DisplayMode>,
 }
 
 impl ActiveClientHandle {
     /// Translates a WaterUI [`SurfaceInputEvent`] and enqueues any resulting
-    /// wire datagram or display-mode update without blocking the UI thread.
-    pub fn handle_surface_input(&self, event: &SurfaceInputEvent) {
+    /// wire datagram or debounced display-mode update without blocking the UI
+    /// thread. Returns `Some(DisplayMode)` when the viewport size changed so
+    /// the UI can persist the preferred display dimensions.
+    pub fn handle_surface_input(&self, event: &SurfaceInputEvent) -> Option<DisplayMode> {
         let action = self.encoder.borrow_mut().handle_event(event);
         match action {
-            ClientSurfaceAction::None => {}
+            ClientSurfaceAction::None => None,
             ClientSurfaceAction::SendInput(pkt) => {
                 let _ = self.input_tx.try_send(pkt);
+                None
             }
             ClientSurfaceAction::UpdateDisplayMode(mode) => {
-                let _ = self
-                    .control_tx
-                    .try_send(ControlMessage::DisplayConfigUpdate(mode));
+                // Latest-wins overwrite inside a capacity-1 channel.
+                while let Err(async_channel::TrySendError::Full(next)) =
+                    self.resize_tx.try_send(mode)
+                {
+                    if self.resize_drain.try_recv().is_err() {
+                        let _ = self.resize_tx.try_send(next);
+                        break;
+                    }
+                }
+                Some(mode)
             }
             ClientSurfaceAction::PasteText(text) => {
                 tracing::debug!(bytes = text.len(), "surface paste event received");
+                None
             }
         }
     }
@@ -194,22 +221,29 @@ pub async fn connect_and_start(
         Err(err) => return Err(ClientRunnerError::Session(err)),
     };
 
-    let (video_source, video_output) = RemoteDesktopSource::new(active_display.hdr_pq);
+    let (raw_video_source, video_output) = RemoteDesktopSource::new(active_display.hdr_pq);
     let (input_tx, input_rx) = bounded::<InputDatagram>(OUTBOUND_INPUT_CAPACITY);
     let (control_tx, control_rx) = bounded::<ControlMessage>(OUTBOUND_CONTROL_CAPACITY);
+    let (resize_tx, resize_rx) = bounded::<DisplayMode>(1);
     let (codec_tx, codec_rx) = bounded::<(u16, DisplayMode, Vec<u8>)>(8);
     let (asset_tx, asset_rx) = bounded::<CursorAssetMessage>(CURSOR_ASSET_CAPACITY);
     let (cursor_tx, cursor_rx) = bounded::<Option<RenderedCursor>>(32);
     let (decode_tx, decode_rx) = bounded::<VideoDecodeCommand>(DECODE_QUEUE_CAPACITY);
 
-    spawn_video_decode_worker(video_output, decode_rx)?;
+    let wakeup_decode_tx = decode_tx.clone();
+    let video_source = raw_video_source.with_attach_wakeup(move || {
+        let _ = wakeup_decode_tx.try_send(VideoDecodeCommand::FlushOutput);
+    });
+
+    spawn_video_decode_worker(video_output, decode_rx, control_tx.clone())?;
 
     let wt_session = session.transport_mut().raw_session().clone();
     let handle = ActiveClientHandle {
         session: wt_session.clone(),
         encoder: Rc::new(RefCell::new(ClientInputEncoder::new(active_display))),
         input_tx,
-        control_tx: control_tx.clone(),
+        resize_tx,
+        resize_drain: resize_rx.clone(),
     };
 
     // Spawn concurrent background session loops on WaterUI's multithreaded pool.
@@ -219,6 +253,7 @@ pub async fn connect_and_start(
         let raw_out = wt_session.clone();
         let raw_uni = wt_session.clone();
         let ctrl_tx_for_datagrams = control_tx.clone();
+        let ctrl_tx_for_resize = control_tx.clone();
         let ctrl_tx_for_ctrl = control_tx.clone();
 
         let datagram_loop = run_datagram_and_video_loop(
@@ -232,12 +267,14 @@ pub async fn connect_and_start(
         );
         let input_send_loop = run_input_send_loop(raw_out, input_rx);
         let uni_accept_loop = run_cursor_asset_loop(raw_uni, asset_tx);
+        let resize_loop = run_resize_debounce_loop(resize_rx, ctrl_tx_for_resize);
         let control_loop = run_control_loop(&mut transport, control_rx, codec_tx, ctrl_tx_for_ctrl);
 
-        futures_util::future::join4(
+        futures_util::future::join5(
             datagram_loop,
             input_send_loop,
             uni_accept_loop,
+            resize_loop,
             control_loop,
         )
         .await;
@@ -323,24 +360,101 @@ async fn run_control_loop(
     futures_util::future::join(send_task, recv_task).await;
 }
 
+async fn run_resize_debounce_loop(
+    resize_rx: Receiver<DisplayMode>,
+    control_tx: Sender<ControlMessage>,
+) {
+    while let Ok(mut pending) = resize_rx.recv().await {
+        #[cfg(not(target_arch = "wasm32"))]
+        loop {
+            let next_fut = resize_rx.recv().fuse();
+            let timer_fut = async_io::Timer::after(RESIZE_DEBOUNCE_DELAY).fuse();
+            futures_util::pin_mut!(next_fut, timer_fut);
+            futures_util::select! {
+                res = next_fut => match res {
+                    Ok(newer) => pending = newer,
+                    Err(_) => return,
+                },
+                _ = timer_fut => break,
+            }
+        }
+        if control_tx
+            .send(ControlMessage::DisplayConfigUpdate(pending))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 fn spawn_video_decode_worker(
     video_output: ClientVideoOutput,
     decode_rx: Receiver<VideoDecodeCommand>,
+    control_tx: Sender<ControlMessage>,
 ) -> Result<(), ClientRunnerError> {
     thread::Builder::new()
         .name("homeroom-video-decode".to_owned())
         .spawn(move || {
             let mut presenter = video_output.into_presenter();
             let mut decoder: Option<ClientVideoDecoder> = None;
+            let mut pending_pre_config: VecDeque<(u16, u32, Duration, Vec<u8>)> =
+                VecDeque::with_capacity(PRE_CONFIG_FRAME_BUFFER);
+            let mut last_kf_request: Option<Instant> = None;
+
+            let mut request_keyframe = |frame_id: u32| {
+                let due = last_kf_request
+                    .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN);
+                if due {
+                    last_kf_request = Some(Instant::now());
+                    let _ = control_tx.try_send(ControlMessage::RequestKeyframe(
+                        KeyframeReason::PacketLoss {
+                            lost_frame_id: frame_id,
+                        },
+                    ));
+                }
+            };
 
             while let Ok(cmd) = decode_rx.recv_blocking() {
                 match cmd {
+                    VideoDecodeCommand::FlushOutput => {
+                        if let Err(err) = presenter.flush_pending() {
+                            tracing::debug!(%err, "failed to flush cached first frame");
+                        }
+                    }
                     VideoDecodeCommand::Configure {
                         codec_epoch,
                         display,
                         hvcc,
                     } => match ClientVideoDecoder::open(codec_epoch, display, &hvcc) {
-                        Ok(dec) => decoder = Some(dec),
+                        Ok(mut dec) => {
+                            let color = dec.frame_color();
+                            // Drain any frames of this epoch that arrived over UDP
+                            // datagrams ahead of `CodecConfig` on the control stream.
+                            while let Some((ep, frame_id, pts, payload)) =
+                                pending_pre_config.pop_front()
+                            {
+                                if ep != codec_epoch {
+                                    continue;
+                                }
+                                match dec.decode_access_unit(ep, &payload, pts) {
+                                    Ok(decoded_frames) => {
+                                        for decoded in decoded_frames {
+                                            if let Err(err) =
+                                                presenter.present_decoded(decoded, color)
+                                            {
+                                                tracing::debug!(%err, "failed to present buffered frame");
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, frame_id, "hardware decode error on buffered frame");
+                                        request_keyframe(frame_id);
+                                    }
+                                }
+                            }
+                            decoder = Some(dec);
+                        }
                         Err(err) => {
                             tracing::error!(%err, codec_epoch, "failed to open hardware HEVC decoder");
                         }
@@ -351,6 +465,18 @@ fn spawn_video_decode_worker(
                         pts,
                         payload,
                     } => {
+                        let waiting_for_epoch = match decoder.as_ref() {
+                            None => true,
+                            Some(dec) if codec_epoch > dec.codec_epoch() => true,
+                            Some(_) => false,
+                        };
+                        if waiting_for_epoch {
+                            if pending_pre_config.len() >= PRE_CONFIG_FRAME_BUFFER {
+                                pending_pre_config.pop_front();
+                            }
+                            pending_pre_config.push_back((codec_epoch, frame_id, pts, payload));
+                            continue;
+                        }
                         let Some(dec) = decoder.as_mut() else {
                             continue;
                         };
@@ -365,6 +491,7 @@ fn spawn_video_decode_worker(
                             }
                             Err(err) => {
                                 tracing::warn!(%err, frame_id, "hardware decode error");
+                                request_keyframe(frame_id);
                             }
                         }
                     }
@@ -445,7 +572,14 @@ async fn run_datagram_and_video_loop(
                                     {
                                         tracing::debug!(
                                             frame_id = frame.frame_id,
-                                            "dropping decoded video frame: decode queue full"
+                                            "decode queue full; requesting recovery keyframe"
+                                        );
+                                        let _ = control_tx.try_send(
+                                            ControlMessage::RequestKeyframe(
+                                                KeyframeReason::PacketLoss {
+                                                    lost_frame_id: frame.frame_id,
+                                                },
+                                            ),
                                         );
                                     }
                                 }
