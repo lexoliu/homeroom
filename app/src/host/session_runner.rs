@@ -273,11 +273,6 @@ async fn serve_one_session(
             return;
         }
     };
-    if store.credentials.is_empty() {
-        tracing::warn!("rejecting client connection: no Passkey registered on host");
-        transport.close(1008, "no Passkey registered on host");
-        return;
-    }
     let host_nonce = match generate_host_nonce() {
         Ok(nonce) => nonce,
         Err(err) => {
