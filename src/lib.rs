@@ -1,8 +1,8 @@
 //! Home Room: remote desktop from an iPad (or browser) client to a Mac host
 //! over a direct Tailscale WebTransport path.
 //!
-//! This crate holds the platform-independent core shared by `homeroom-host`
-//! (macOS), `homeroom-client` (iPadOS), and future WebAssembly clients:
+//! This crate holds the platform-independent core shared by `homeroom-app`
+//! (macOS host + client, iPadOS/iOS client) and future WebAssembly clients:
 //! validated host names, the v1 wire protocol, Reed-Solomon SIMD FEC video
 //! framing, delay-gradient congestion control, Passkey authentication, and the
 //! transport-agnostic session state machines.

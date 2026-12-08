@@ -34,13 +34,13 @@ pub struct HostCredentialStore {
 }
 
 impl HostCredentialStore {
-    /// Returns the JSON store path inside the host's documents directory.
+    /// Returns the JSON store path inside the app's private data directory.
     ///
     /// # Errors
     ///
     /// Returns [`CredentialStoreError::Fs`] if the directory cannot be resolved.
     pub fn default_path() -> Result<PathBuf, CredentialStoreError> {
-        Ok(WaterFs::documents_dir()?.join(CREDENTIALS_FILE))
+        Ok(crate::app_data_dir()?.join(CREDENTIALS_FILE))
     }
 
     /// Loads the credential store from `path` (returning an empty store if absent).

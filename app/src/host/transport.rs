@@ -28,7 +28,7 @@ use skyzen::runtime::native::{
 use skyzen::webtransport::{RecvStream, SendStream, WebTransportSession, WebTransportUpgrade};
 use thiserror::Error;
 
-use crate::tailscale::TailscaleCert;
+use super::tailscale::TailscaleCert;
 
 /// Bounded queue of newly established WebTransport sessions waiting to be
 /// accepted by the host session loop.
@@ -394,6 +394,7 @@ impl SessionTransport for HostWebTransport {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
+    use crate::client::transport::ClientWebTransport;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use homeroom::auth::StoredCredential;
@@ -407,7 +408,6 @@ mod tests {
         ClientAuthAssertion, ClientDatagramEvent, ClientSession, ClientSessionConfig,
         HostDatagramEvent, HostSession, HostSessionConfig, hash_cursor_asset,
     };
-    use homeroom_client::transport::ClientWebTransport;
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};

@@ -26,7 +26,7 @@ use waterkit_video_core::{
     ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo,
 };
 
-use crate::input::DisplayBounds;
+use super::input::DisplayBounds;
 
 /// Errors raised while setting up or driving the macOS host video pipeline.
 #[derive(Debug, Error)]

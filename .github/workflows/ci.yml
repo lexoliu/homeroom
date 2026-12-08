@@ -19,8 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
-      host: ${{ steps.filter.outputs.host }}
-      client: ${{ steps.filter.outputs.client }}
+      app: ${{ steps.filter.outputs.app }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -32,22 +31,14 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'src/**'
-              - 'host/**'
-              - 'client/**'
+              - 'app/**'
               - '.github/workflows/ci.yml'
-            host:
+            app:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'src/**'
-              - 'host/**'
-              - '.github/workflows/ci.yml'
-            client:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
-              - 'src/**'
-              - 'client/**'
+              - 'app/**'
               - '.github/workflows/ci.yml'
 
   rust-lint-test:
@@ -84,7 +75,7 @@ jobs:
   water-cli:
     name: Prepare water CLI
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.host == 'true' || needs.changes.outputs.client == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.app == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +85,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/water
-          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('app/Water.toml') }}
 
       - name: Rust toolchain
         if: steps.water-cli-cache.outputs.cache-hit != 'true'
@@ -116,10 +107,10 @@ jobs:
         if: steps.water-cli-cache.outputs.cache-hit == 'true'
         run: water --version
 
-  build-host:
-    name: Build host app (macOS)
+  build-macos:
+    name: Build app (macOS)
     needs: [changes, water-cli]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.host == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.app == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -137,29 +128,29 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/water
-          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('app/Water.toml') }}
           fail-on-cache-miss: true
 
       - name: Verify water CLI
         run: water --version
 
-      - name: Package macOS host app
+      - name: Package macOS app
         env:
           WATERUI_DISABLE_SCCACHE: "1"
-        run: water package --platform macos --backend apple --debug --path host
+        run: water package --platform macos --backend apple --debug --path app
 
-      - name: Upload host app artifact
+      - name: Upload macOS app artifact
         uses: actions/upload-artifact@v4
         with:
-          name: homeroom-host-macos
-          path: host/target/package/
+          name: homeroom-macos
+          path: app/target/package/
           retention-days: 90
           if-no-files-found: error
 
-  build-client:
-    name: Build client app (iOS simulator)
+  build-ios-sim:
+    name: Build app (iOS simulator)
     needs: [changes, water-cli]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.client == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.app == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -179,29 +170,29 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/water
-          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('host/Water.toml') }}
+          key: ${{ runner.os }}-water-cli-debug-${{ hashFiles('app/Water.toml') }}
           fail-on-cache-miss: true
 
       - name: Verify water CLI
         run: water --version
 
-      - name: Package iOS simulator client app
+      - name: Package iOS simulator app
         env:
           WATERUI_DISABLE_SCCACHE: "1"
-        run: water package --platform ios-simulator --backend apple --debug --path client
+        run: water package --platform ios-simulator --backend apple --debug --path app
 
-      - name: Upload client app artifact
+      - name: Upload iOS simulator app artifact
         uses: actions/upload-artifact@v4
         with:
-          name: homeroom-client-ios-sim
-          path: client/target/package/
+          name: homeroom-ios-sim
+          path: app/target/package/
           retention-days: 90
           if-no-files-found: error
 
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, rust-lint-test, water-cli, build-host, build-client]
+    needs: [changes, rust-lint-test, water-cli, build-macos, build-ios-sim]
     runs-on: ubuntu-latest
     steps:
       - name: Check job outcomes
@@ -210,8 +201,8 @@ jobs:
             "${{ needs.changes.result }}" \
             "${{ needs.rust-lint-test.result }}" \
             "${{ needs.water-cli.result }}" \
-            "${{ needs.build-host.result }}" \
-            "${{ needs.build-client.result }}"; do
+            "${{ needs.build-macos.result }}" \
+            "${{ needs.build-ios-sim.result }}"; do
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
               echo "Job failed or cancelled: $result"
               exit 1

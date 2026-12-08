@@ -204,6 +204,16 @@ pub fn provision_tls_cert(
             path: TAILSCALE_CLI,
         });
     }
+    for path in [cert_path, key_path] {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| TailscaleError::SpawnFailed {
+                path: TAILSCALE_CLI,
+                source,
+            })?;
+        }
+    }
     let output = Command::new(TAILSCALE_CLI)
         .arg("cert")
         .arg("--cert-file")

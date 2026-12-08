@@ -15,13 +15,7 @@ git_release_name = "v{{ version }}"
 publish = false
 
 [[package]]
-name = "homeroom-host"
-git_tag_name = "host/v{{ version }}"
-git_release_name = "host/v{{ version }}"
-publish = false
-
-[[package]]
-name = "homeroom-client"
-git_tag_name = "client/v{{ version }}"
-git_release_name = "client/v{{ version }}"
+name = "homeroom-app"
+git_tag_name = "app/v{{ version }}"
+git_release_name = "app/v{{ version }}"
 publish = false
