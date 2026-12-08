@@ -12,11 +12,16 @@ crate-type = ["lib"]
 
 [dependencies]
 async-channel.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 homeroom = { workspace = true, features = ["clipboard"] }
 http-kit.workspace = true
+p256.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 waterkit-codec = { workspace = true, features = ["gpu"] }
@@ -37,20 +42,15 @@ dirs.workspace = true
 zenwave = { workspace = true, features = ["webtransport"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-base64.workspace = true
 futures-core.workspace = true
-getrandom.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 skyzen = { workspace = true, features = ["rt", "webtransport"] }
 waterkit-automation.workspace = true
 waterkit-screen.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-p256.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 time = { version = "0.3", default-features = false, features = ["std"] }

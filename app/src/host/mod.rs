@@ -5,6 +5,7 @@
 pub mod credentials;
 pub mod cursor;
 pub mod input;
+pub mod pairing;
 pub mod passkey;
 pub mod permissions;
 pub mod session_runner;

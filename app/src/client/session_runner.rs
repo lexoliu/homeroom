@@ -27,8 +27,8 @@ use waterui::graphics::input::SurfaceInputEvent;
 use zenwave::webtransport::WebTransportSession;
 
 use super::cursor::{ClientCursorState, RenderedCursor};
+use super::device_key::{DeviceKeyError, LocalDeviceKey};
 use super::input::{ClientInputEncoder, ClientSurfaceAction};
-use super::passkey::sign_session_challenge;
 use super::transport::{ClientTransportError, ClientWebTransport};
 use super::video::{ClientVideoDecoder, ClientVideoOutput, RemoteDesktopSource};
 
@@ -72,7 +72,13 @@ pub enum ClientRunnerError {
     /// Establishing the underlying WebTransport connection failed.
     #[error(transparent)]
     Transport(#[from] ClientTransportError),
-    /// Passkey handshake or wire session setup failed.
+    /// This device is not yet paired with the target Mac host.
+    #[error("This device is not paired with the target Mac yet.")]
+    NotPaired,
+    /// Local device key storage or signing failed.
+    #[error(transparent)]
+    DeviceKey(#[from] DeviceKeyError),
+    /// Handshake or wire session setup failed.
     #[error(transparent)]
     Session(#[from] SessionError),
     /// Spawning the dedicated hardware video decode thread failed.
@@ -154,13 +160,39 @@ pub async fn connect_and_start(
         },
     );
 
-    let active_display = session
-        .connect_handshake(|rp_id, challenge, allowed| async move {
-            sign_session_challenge(&rp_id, &challenge, &allowed)
-                .await
-                .map_err(|err| SessionError::Transport(err.to_string()))
+    let not_paired = std::rc::Rc::new(std::cell::Cell::new(false));
+    let not_paired_cb = std::rc::Rc::clone(&not_paired);
+
+    let active_display = match session
+        .connect_handshake(|rp_id, challenge, allowed| {
+            let not_paired = std::rc::Rc::clone(&not_paired_cb);
+            async move {
+                let mut key = LocalDeviceKey::load_or_create()
+                    .map_err(|err| SessionError::Transport(err.to_string()))?;
+                match key.sign_session_challenge(&rp_id, &challenge, &allowed) {
+                    Ok(assertion) => Ok(assertion),
+                    Err(DeviceKeyError::NotPaired) => {
+                        not_paired.set(true);
+                        Err(SessionError::Transport("device not paired".to_owned()))
+                    }
+                    Err(err) => Err(SessionError::Transport(err.to_string())),
+                }
+            }
         })
-        .await?;
+        .await
+    {
+        Ok(display) => display,
+        Err(err) if not_paired.get() => {
+            tracing::info!(%host, "target Mac has not paired this device yet");
+            let _ = err;
+            return Err(ClientRunnerError::NotPaired);
+        }
+        Err(SessionError::AuthRejected(reason)) => {
+            tracing::warn!(%host, %reason, "host rejected authentication; device may need re-pairing");
+            return Err(ClientRunnerError::NotPaired);
+        }
+        Err(err) => return Err(ClientRunnerError::Session(err)),
+    };
 
     let (video_source, video_output) = RemoteDesktopSource::new(active_display.hdr_pq);
     let (input_tx, input_rx) = bounded::<InputDatagram>(OUTBOUND_INPUT_CAPACITY);
