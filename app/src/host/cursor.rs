@@ -42,6 +42,8 @@ pub fn compute_cursor_id(
 pub struct MacCursorObserver {
     bounds: DisplayBounds,
     last_cursor_id: u64,
+    #[cfg(target_os = "macos")]
+    last_raw_hash: u64,
     next_seq: u32,
 }
 
@@ -52,6 +54,8 @@ impl MacCursorObserver {
         Self {
             bounds,
             last_cursor_id: 0,
+            #[cfg(target_os = "macos")]
+            last_raw_hash: 0,
             next_seq: 0,
         }
     }
@@ -106,14 +110,18 @@ impl MacCursorObserver {
 
         let event = CGEvent::new(None).ok_or(CursorCaptureError::LocationUnavailable)?;
         let loc = CGEvent::location(Some(&event));
-        let asset = capture_current_system_cursor()?;
+        let asset = capture_current_system_cursor_if_changed(&mut self.last_raw_hash)?;
         Ok(self.record_sample(loc.x, loc.y, asset))
     }
 }
 
-/// Captures `NSCursor.currentSystemCursor` as a PNG [`CursorAssetMessage`].
+/// Captures `NSCursor.currentSystemCursor` as a PNG [`CursorAssetMessage`] only
+/// when its raw TIFF bytes or hotspot changed since `last_raw_hash`, avoiding
+/// per-frame PNG compression on the macOS main thread.
 #[cfg(target_os = "macos")]
-fn capture_current_system_cursor() -> Result<Option<CursorAssetMessage>, CursorCaptureError> {
+fn capture_current_system_cursor_if_changed(
+    last_raw_hash: &mut u64,
+) -> Result<Option<CursorAssetMessage>, CursorCaptureError> {
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSCursor};
     use objc2_foundation::NSDictionary;
 
@@ -132,6 +140,20 @@ fn capture_current_system_cursor() -> Result<Option<CursorAssetMessage>, CursorC
         .ok_or(CursorCaptureError::BitmapUnavailable(
             "NSImage.TIFFRepresentation returned nil",
         ))?;
+    let tiff_bytes = tiff.to_vec();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let raw_hash = compute_cursor_id(
+        logical_size.width.round().max(0.0) as u16,
+        logical_size.height.round().max(0.0) as u16,
+        hot.x as f32,
+        hot.y as f32,
+        CursorImageFormat::Png,
+        &tiff_bytes,
+    );
+    if raw_hash == *last_raw_hash {
+        return Ok(None);
+    }
+
     let bitmap = NSBitmapImageRep::imageRepWithData(&tiff).ok_or(
         CursorCaptureError::BitmapUnavailable("NSBitmapImageRep.imageRepWithData returned nil"),
     )?;
@@ -173,6 +195,7 @@ fn capture_current_system_cursor() -> Result<Option<CursorAssetMessage>, CursorC
         CursorImageFormat::Png,
         &data,
     );
+    *last_raw_hash = raw_hash;
 
     Ok(Some(CursorAssetMessage {
         cursor_id,

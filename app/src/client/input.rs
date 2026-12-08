@@ -77,7 +77,13 @@ impl ClientInputEncoder {
                     refresh_hz: self.host_display.refresh_hz,
                     hdr_pq: self.host_display.hdr_pq,
                 };
-                if updated == self.host_display {
+                let width_delta = updated.pixel_width.abs_diff(self.host_display.pixel_width);
+                let height_delta = updated
+                    .pixel_height
+                    .abs_diff(self.host_display.pixel_height);
+                let scale_changed =
+                    (updated.scale_factor - self.host_display.scale_factor).abs() > 0.01;
+                if width_delta <= 4 && height_delta <= 4 && !scale_changed {
                     return ClientSurfaceAction::None;
                 }
                 self.host_display = updated;

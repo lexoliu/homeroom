@@ -505,8 +505,15 @@ impl FrameReassembler {
         }
 
         if let Some(active) = self.active_epoch {
-            if header.codec_epoch != active {
+            if header.codec_epoch < active {
                 return Ok(Vec::new());
+            }
+            if header.codec_epoch > active {
+                // New epoch datagrams can overtake `CodecConfig` on the
+                // reliable control stream; advance immediately instead of
+                // dropping the new epoch's initial keyframe.
+                self.active_epoch = Some(header.codec_epoch);
+                self.in_flight.clear();
             }
         } else {
             self.active_epoch = Some(header.codec_epoch);
@@ -744,5 +751,34 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ReassemblyEvent::Frame(f) if f.frame_id == 6))
         );
+    }
+
+    #[test]
+    fn advances_epoch_when_newer_epoch_datagram_arrives_before_control_update() {
+        let mut encoder = FecEncoder::new(FecConfig::default()).unwrap();
+        let mut shards = EncodedFrameShards::default();
+        let frame = synthetic_frame(8_000, 0x33);
+        encoder
+            .encode_frame_into(2, 10, 0, VideoShardFlags::KEYFRAME, &frame, &mut shards)
+            .unwrap();
+
+        let mut reassembler = FrameReassembler::new(3);
+        reassembler.set_epoch(1);
+
+        let mut emitted = None;
+        for dgram in shards.iter() {
+            for ev in reassembler.ingest(dgram).unwrap() {
+                if matches!(ev, ReassemblyEvent::Frame(_)) {
+                    emitted = Some(ev);
+                }
+            }
+        }
+        match emitted {
+            Some(ReassemblyEvent::Frame(rebuilt)) => {
+                assert_eq!(rebuilt.codec_epoch, 2);
+                assert_eq!(rebuilt.payload, frame);
+            }
+            other => panic!("expected frame from newer epoch 2, got {other:?}"),
+        }
     }
 }

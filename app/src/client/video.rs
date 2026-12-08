@@ -127,13 +127,40 @@ pub struct ClientVideoPresenter {
     output_rx: Receiver<FrameOutput>,
     output: Option<FrameOutput>,
     uploader: DecodedFrameUploader,
+    /// Latest decoded frame cached when decode completes before the UI attaches
+    /// its GPU [`FrameOutput`], flushed immediately on [`Self::flush_pending`].
+    pending_frame: Option<(DecodedFrame, FrameColor)>,
 }
 
 impl ClientVideoPresenter {
+    /// Checks for a newly attached GPU [`FrameOutput`] and immediately presents
+    /// any cached first frame without waiting for the next network packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientVideoError`] if presenting the cached frame fails.
+    pub fn flush_pending(&mut self) -> Result<bool, ClientVideoError> {
+        self.drain_output_updates();
+        if self.output.is_some()
+            && let Some((decoded, color)) = self.pending_frame.take()
+        {
+            return self.present_now(decoded, color);
+        }
+        Ok(false)
+    }
+
+    fn drain_output_updates(&mut self) {
+        while let Ok(next_output) = self.output_rx.try_recv() {
+            self.output = Some(next_output);
+            self.uploader = DecodedFrameUploader::new();
+        }
+    }
+
     /// Imports a hardware-decoded frame in place onto WaterUI's GPU device and
     /// publishes it to the single-slot mailbox.
     ///
-    /// Returns `Ok(false)` if the UI layer has not attached a GPU device yet.
+    /// If the UI layer has not attached a GPU device yet, caches the latest
+    /// decoded frame so it presents immediately once attached.
     ///
     /// # Errors
     ///
@@ -143,15 +170,27 @@ impl ClientVideoPresenter {
         decoded: DecodedFrame,
         color: FrameColor,
     ) -> Result<bool, ClientVideoError> {
-        while let Ok(next_output) = self.output_rx.try_recv() {
-            self.output = Some(next_output);
-            self.uploader = DecodedFrameUploader::new();
+        self.drain_output_updates();
+        if self.output.is_none() {
+            self.pending_frame = Some((decoded, color));
+            return Ok(false);
         }
+        self.pending_frame = None;
+        self.present_now(decoded, color)
+    }
+
+    fn present_now(
+        &mut self,
+        decoded: DecodedFrame,
+        color: FrameColor,
+    ) -> Result<bool, ClientVideoError> {
         let Some(output) = self.output.as_ref() else {
+            self.pending_frame = Some((decoded, color));
             return Ok(false);
         };
         if output.is_retired() {
             self.output = None;
+            self.pending_frame = Some((decoded, color));
             return Err(ClientVideoError::Retired(RetiredOutput));
         }
 
@@ -202,15 +241,24 @@ impl ClientVideoOutput {
             output_rx: self.output_rx,
             output: None,
             uploader: DecodedFrameUploader::new(),
+            pending_frame: None,
         }
     }
 }
 
 /// WaterUI [`ExternalFrameSource`] feeding the remote desktop layer.
-#[derive(Debug)]
 pub struct RemoteDesktopSource {
     output_tx: Sender<FrameOutput>,
+    on_attach: Option<Box<dyn Fn() + Send>>,
     hdr_pq: bool,
+}
+
+impl std::fmt::Debug for RemoteDesktopSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopSource")
+            .field("hdr_pq", &self.hdr_pq)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteDesktopSource {
@@ -218,13 +266,31 @@ impl RemoteDesktopSource {
     #[must_use]
     pub fn new(hdr_pq: bool) -> (Self, ClientVideoOutput) {
         let (output_tx, output_rx) = mpsc::channel();
-        (Self { output_tx, hdr_pq }, ClientVideoOutput { output_rx })
+        (
+            Self {
+                output_tx,
+                on_attach: None,
+                hdr_pq,
+            },
+            ClientVideoOutput { output_rx },
+        )
+    }
+
+    /// Registers a non-blocking wakeup callback invoked immediately when the
+    /// UI attaches its GPU [`FrameOutput`].
+    #[must_use]
+    pub fn with_attach_wakeup(mut self, wakeup: impl Fn() + Send + 'static) -> Self {
+        self.on_attach = Some(Box::new(wakeup));
+        self
     }
 }
 
 impl ExternalFrameSource for RemoteDesktopSource {
     fn start(&mut self, output: FrameOutput) {
         let _ = self.output_tx.send(output);
+        if let Some(wakeup) = &self.on_attach {
+            wakeup();
+        }
     }
 
     fn is_opaque(&self) -> bool {

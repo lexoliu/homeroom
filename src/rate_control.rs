@@ -36,11 +36,11 @@ pub struct RateControlConfig {
 impl Default for RateControlConfig {
     fn default() -> Self {
         Self {
-            min_bitrate_bps: 15_000_000,
+            min_bitrate_bps: 4_000_000,
             max_bitrate_bps: 150_000_000,
-            initial_bitrate_bps: 80_000_000,
+            initial_bitrate_bps: 20_000_000,
             frame_rate_hz: 60,
-            min_fec_bps: 500,
+            min_fec_bps: 1000,
             max_fec_bps: 3500,
             overuse_threshold_us: 2_000,
         }
