@@ -86,8 +86,15 @@ pub fn display_mode_to_virtual_mode(
         .dynamic_range(dynamic_range))
 }
 
-/// Builds a [`VirtualDisplayConfig`] sized so landscape/portrait rotation fits
-/// inside `max_pixels` for in-place [`VirtualDisplay::apply_mode`] updates.
+/// Virtual display descriptor pixel ceiling in both axes (6K Pro Display XDR,
+/// 5K Studio Display, 16" MacBook Pro Retina, and 13" iPad Pro in either
+/// orientation) so enlarging a client window switches mode in place without
+/// exceeding `max_pixels`.
+const VIRTUAL_DISPLAY_MAX_PIXELS: u32 = 6144;
+
+/// Builds a [`VirtualDisplayConfig`] sized so enlarging the window or rotating
+/// between landscape and portrait fits inside `max_pixels` for in-place
+/// [`VirtualDisplay::apply_mode`] updates.
 ///
 /// # Errors
 ///
@@ -98,7 +105,10 @@ pub fn display_mode_to_virtual_config(
     mode: DisplayMode,
 ) -> Result<VirtualDisplayConfig, VideoPipelineError> {
     let vmode = display_mode_to_virtual_mode(mode)?;
-    let max_dim = mode.pixel_width.max(mode.pixel_height);
+    let max_dim = mode
+        .pixel_width
+        .max(mode.pixel_height)
+        .max(VIRTUAL_DISPLAY_MAX_PIXELS);
     let max_px = NonZeroU32::new(max_dim).ok_or(VideoPipelineError::InvalidDisplayMode(
         "max pixel dim is zero",
     ))?;
@@ -410,7 +420,8 @@ impl HostDisplayPipeline {
             origin_y: rect.y(),
             width_pt: rect.width(),
             height_pt: rect.height(),
-            scale_factor: f64::from(self.display.scale().factor()),
+            stream_width_px: f64::from(self.mode.pixel_width),
+            stream_height_px: f64::from(self.mode.pixel_height),
         }
     }
 
@@ -498,6 +509,23 @@ mod tests {
         assert_eq!(ecfg.input_pixel_format(), InputPixelFormat::Nv12);
         assert_eq!(ecfg.color_info().transfer, TransferFunction::Sdr);
         assert_eq!(ecfg.color_info().primaries, ColorPrimaries::Bt709);
+    }
+
+    #[test]
+    fn small_initial_window_still_reserves_headroom_for_enlarging_in_place() {
+        let small = DisplayMode {
+            pixel_width: 1600,
+            pixel_height: 1054,
+            scale_factor: 2.0,
+            refresh_hz: 60,
+            hdr_pq: true,
+        };
+        let vcfg = display_mode_to_virtual_config("Home Room", 42, small).expect("valid vcfg");
+        assert_eq!(vcfg.mode().width().get(), 800);
+        assert_eq!(vcfg.mode().height().get(), 527);
+        const {
+            assert!(VIRTUAL_DISPLAY_MAX_PIXELS >= 6016);
+        }
     }
 
     #[test]

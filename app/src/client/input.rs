@@ -65,8 +65,8 @@ impl ClientInputEncoder {
             SurfaceInputEvent::Resize { size, scale } => {
                 self.surface_size = *size;
                 self.surface_scale = scale.max(1.0);
-                let px_w = round_positive_u32(size.width * f64::from(self.surface_scale));
-                let px_h = round_positive_u32(size.height * f64::from(self.surface_scale));
+                let px_w = round_even_positive_u32(size.width * f64::from(self.surface_scale));
+                let px_h = round_even_positive_u32(size.height * f64::from(self.surface_scale));
                 if px_w == 0 || px_h == 0 {
                     return ClientSurfaceAction::None;
                 }
@@ -186,11 +186,13 @@ impl ClientInputEncoder {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn round_positive_u32(value: f64) -> u32 {
+fn round_even_positive_u32(value: f64) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         0
     } else {
-        value.round().min(f64::from(u32::MAX)) as u32
+        // Align to 2-pixel boundaries for 4:2:0 YCbCr (P010/NV12) and 2x Retina virtual displays.
+        let rounded = value.round().min(f64::from(u32::MAX)) as u32;
+        (rounded & !1).max(2)
     }
 }
 

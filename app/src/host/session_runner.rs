@@ -82,14 +82,182 @@ impl std::fmt::Debug for MainThreadDisplayCommand {
     }
 }
 
-fn display_bounds(display: &VirtualDisplay) -> DisplayBounds {
+fn display_bounds(display: &VirtualDisplay, mode: DisplayMode) -> DisplayBounds {
     let rect = display.bounds();
     DisplayBounds {
         origin_x: rect.x(),
         origin_y: rect.y(),
         width_pt: rect.width(),
         height_pt: rect.height(),
-        scale_factor: f64::from(display.scale().factor()),
+        stream_width_px: f64::from(mode.pixel_width),
+        stream_height_px: f64::from(mode.pixel_height),
+    }
+}
+
+/// Switches `display_id` to the exact macOS display mode matching `mode`'s
+/// logical point size and backing pixel size when macOS's `CGVirtualDisplay`
+/// defaulted to a 2x-larger scaled HiDPI mode (which makes UI half-size).
+fn select_matching_display_mode(display_id: u32, mode: DisplayMode) {
+    use objc2_core_graphics::{
+        CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayMode,
+        CGDisplaySetDisplayMode, CGError,
+    };
+
+    let scale = if mode.scale_factor >= 1.5 {
+        2usize
+    } else {
+        1usize
+    };
+    let target_w_px = mode.pixel_width as usize;
+    let target_h_px = mode.pixel_height as usize;
+    let target_w_pt = target_w_px.div_ceil(scale);
+    let target_h_pt = target_h_px.div_ceil(scale);
+
+    if let Some(current) = CGDisplayCopyDisplayMode(display_id)
+        && CGDisplayMode::width(Some(&current)) == target_w_pt
+        && CGDisplayMode::height(Some(&current)) == target_h_pt
+        && CGDisplayMode::pixel_width(Some(&current)) == target_w_px
+        && CGDisplayMode::pixel_height(Some(&current)) == target_h_px
+    {
+        return;
+    }
+
+    // SAFETY: `options` is `None`; CoreGraphics returns a CFArray of `CGDisplayMode` objects.
+    let Some(modes) = (unsafe { CGDisplayCopyAllDisplayModes(display_id, None) }) else {
+        return;
+    };
+    let count = modes.count();
+    let mut exact_match: Option<*const CGDisplayMode> = None;
+    for idx in 0..count {
+        // SAFETY: `idx < count` and CoreGraphics populates this array with `CGDisplayModeRef`s.
+        let raw = unsafe { modes.value_at_index(idx) }.cast::<CGDisplayMode>();
+        if raw.is_null() {
+            continue;
+        }
+        // SAFETY: `raw` is a valid non-null `CGDisplayMode` owned by `modes` for this loop.
+        let candidate = unsafe { &*raw };
+        if CGDisplayMode::width(Some(candidate)) == target_w_pt
+            && CGDisplayMode::height(Some(candidate)) == target_h_pt
+            && CGDisplayMode::pixel_width(Some(candidate)) == target_w_px
+            && CGDisplayMode::pixel_height(Some(candidate)) == target_h_px
+        {
+            exact_match = Some(raw);
+            break;
+        }
+    }
+
+    if let Some(raw) = exact_match {
+        // SAFETY: `raw` points to a valid `CGDisplayMode` kept alive by `modes`.
+        let matched = unsafe { &*raw };
+        // SAFETY: `options` is `None`.
+        let status = unsafe { CGDisplaySetDisplayMode(display_id, Some(matched), None) };
+        if status != CGError::Success {
+            tracing::warn!(
+                ?status,
+                display_id,
+                target_w_pt,
+                target_h_pt,
+                target_w_px,
+                target_h_px,
+                "failed to select exact HiDPI display mode"
+            );
+        }
+    }
+}
+
+/// Promotes a virtual display to be macOS's primary (`main`) display at global
+/// origin `(0, 0)` while a remote session is active so the Dock, Spotlight, and
+/// newly launched applications appear on the streamed display, and restores the
+/// previous primary display on drop.
+struct MainDisplayGuard {
+    previous_main: u32,
+}
+
+impl MainDisplayGuard {
+    fn promote(display: &VirtualDisplay) -> Option<Self> {
+        let target_id = display.id();
+        let previous_main = objc2_core_graphics::CGMainDisplayID();
+        if previous_main == target_id {
+            return None;
+        }
+        let width_pt = display.bounds().width().round();
+        #[allow(clippy::cast_possible_truncation)]
+        let sibling_x = width_pt.clamp(1.0, f64::from(i32::MAX)) as i32;
+        if let Err(err) = configure_main_display(target_id, Some((previous_main, sibling_x))) {
+            tracing::warn!(%err, target_id, previous_main, "failed to promote virtual display to main");
+            return None;
+        }
+        Some(Self { previous_main })
+    }
+
+    fn retarget(&mut self, display: &VirtualDisplay) {
+        let target_id = display.id();
+        if objc2_core_graphics::CGMainDisplayID() == target_id {
+            return;
+        }
+        let width_pt = display.bounds().width().round();
+        #[allow(clippy::cast_possible_truncation)]
+        let sibling_x = width_pt.clamp(1.0, f64::from(i32::MAX)) as i32;
+        if let Err(err) = configure_main_display(target_id, Some((self.previous_main, sibling_x))) {
+            tracing::warn!(%err, target_id, "failed to re-promote recreated virtual display to main");
+        }
+    }
+}
+
+impl Drop for MainDisplayGuard {
+    fn drop(&mut self) {
+        if self.previous_main != 0
+            && objc2_core_graphics::CGMainDisplayID() != self.previous_main
+            && let Err(err) = configure_main_display(self.previous_main, None)
+        {
+            tracing::debug!(%err, previous_main = self.previous_main, "failed to restore previous main display");
+        }
+    }
+}
+
+fn configure_main_display(main_id: u32, sibling: Option<(u32, i32)>) -> Result<(), String> {
+    use std::ptr;
+
+    use objc2_core_graphics::{
+        CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
+        CGConfigureDisplayOrigin, CGConfigureOption, CGDisplayConfigRef, CGError,
+    };
+
+    let mut cfg: CGDisplayConfigRef = ptr::null_mut();
+    // SAFETY: `cfg` is a valid out-pointer for CoreGraphics display configuration.
+    let begin = unsafe { CGBeginDisplayConfiguration(&raw mut cfg) };
+    if begin != CGError::Success {
+        return Err(format!("CGBeginDisplayConfiguration failed: {begin:?}"));
+    }
+    // SAFETY: `cfg` was initialized by `CGBeginDisplayConfiguration`.
+    let set_main = unsafe { CGConfigureDisplayOrigin(cfg, main_id, 0, 0) };
+    if set_main != CGError::Success {
+        // SAFETY: `cfg` is active and not yet completed.
+        unsafe { CGCancelDisplayConfiguration(cfg) };
+        return Err(format!(
+            "CGConfigureDisplayOrigin(main) failed: {set_main:?}"
+        ));
+    }
+    if let Some((sibling_id, sibling_x)) = sibling
+        && sibling_id != 0
+        && sibling_id != main_id
+    {
+        // SAFETY: `cfg` is active and placing the prior main beside `(0, 0)` avoids overlap.
+        let set_sib = unsafe { CGConfigureDisplayOrigin(cfg, sibling_id, sibling_x, 0) };
+        if set_sib != CGError::Success {
+            tracing::debug!(
+                ?set_sib,
+                sibling_id,
+                "unable to offset previous main display"
+            );
+        }
+    }
+    // SAFETY: `cfg` is active; completing consumes it for this login session.
+    let done = unsafe { CGCompleteDisplayConfiguration(cfg, CGConfigureOption::ForSession) };
+    if done == CGError::Success {
+        Ok(())
+    } else {
+        Err(format!("CGCompleteDisplayConfiguration failed: {done:?}"))
     }
 }
 
@@ -103,12 +271,14 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
     let mut display_host = DisplayHost::new(mtm);
     let mut active_display: Option<VirtualDisplay> = None;
     let mut active_stream: Option<DisplayStream> = None;
+    let mut main_display_guard: Option<MainDisplayGuard> = None;
     let mut cursor_observer: Option<MacCursorObserver> = None;
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
             MainThreadDisplayCommand::Start { mode, reply } => {
                 active_stream = None;
+                main_display_guard = None;
                 active_display = None;
                 cursor_observer = None;
 
@@ -118,21 +288,24 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                             .map_err(|err| err.to_string())?;
                     let display =
                         VirtualDisplay::new(&vcfg, &mut display_host).map_err(|e| e.to_string())?;
+                    select_matching_display_mode(display.id(), mode);
+                    let guard = MainDisplayGuard::promote(&display);
                     let scfg = display_mode_to_stream_config(mode).map_err(|e| e.to_string())?;
                     let mut stream = DisplayStream::new(display.id(), scfg)
                         .await
                         .map_err(|e| e.to_string())?;
                     stream.resume().await.map_err(|e| e.to_string())?;
-                    let bounds = display_bounds(&display);
+                    let bounds = display_bounds(&display, mode);
                     let frames: FrameStream = Box::pin(stream.frames());
-                    Ok::<_, String>((display, stream, bounds, frames))
+                    Ok::<_, String>((display, stream, guard, bounds, frames))
                 }
                 .await;
 
                 match outcome {
-                    Ok((display, stream, bounds, frames)) => {
+                    Ok((display, stream, guard, bounds, frames)) => {
                         active_display = Some(display);
                         active_stream = Some(stream);
+                        main_display_guard = guard;
                         cursor_observer = Some(MacCursorObserver::new(bounds));
                         let _ = reply.send(Ok((bounds, frames))).await;
                     }
@@ -142,30 +315,80 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                 }
             }
             MainThreadDisplayCommand::Reconfigure { mode, reply } => {
-                let outcome = async {
-                    let display = active_display
-                        .as_mut()
-                        .ok_or_else(|| "virtual display not started".to_owned())?;
-                    let stream = active_stream
-                        .as_mut()
-                        .ok_or_else(|| "display stream not started".to_owned())?;
-                    let vmode = display_mode_to_virtual_mode(mode).map_err(|e| e.to_string())?;
-                    display.apply_mode(vmode).map_err(|e| e.to_string())?;
-                    let scfg = display_mode_to_stream_config(mode).map_err(|e| e.to_string())?;
-                    stream
-                        .update_config(scfg)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let bounds = display_bounds(display);
-                    let frames: FrameStream = Box::pin(stream.frames());
-                    Ok::<_, String>((bounds, frames))
-                }
-                .await;
+                let vmode_res = display_mode_to_virtual_mode(mode).map_err(|e| e.to_string());
+                let scfg_res = display_mode_to_stream_config(mode).map_err(|e| e.to_string());
+                let outcome = match (vmode_res, scfg_res) {
+                    (Ok(vmode), Ok(scfg)) => {
+                        let needs_recreate = match active_display.as_mut() {
+                            Some(display) => match display.apply_mode(vmode) {
+                                Ok(()) => Ok(false),
+                                Err(waterkit_automation::Error::ExceedsMaxPixels { .. }) => {
+                                    Ok(true)
+                                }
+                                Err(err) => Err(err.to_string()),
+                            },
+                            None => Err("virtual display not started".to_owned()),
+                        };
+                        match needs_recreate {
+                            Ok(false) => {
+                                if let (Some(display), Some(stream)) =
+                                    (active_display.as_ref(), active_stream.as_mut())
+                                {
+                                    select_matching_display_mode(display.id(), mode);
+                                    match stream.update_config(scfg).await {
+                                        Ok(()) => {
+                                            let bounds = display_bounds(display, mode);
+                                            let frames: FrameStream = Box::pin(stream.frames());
+                                            Ok((bounds, frames))
+                                        }
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                } else {
+                                    Err("display stream not started".to_owned())
+                                }
+                            }
+                            Ok(true) => {
+                                active_stream = None;
+                                active_display = None;
+                                async {
+                                    let vcfg = display_mode_to_virtual_config(
+                                        "Home Room",
+                                        VIRTUAL_DISPLAY_SERIAL,
+                                        mode,
+                                    )
+                                    .map_err(|err| err.to_string())?;
+                                    let display = VirtualDisplay::new(&vcfg, &mut display_host)
+                                        .map_err(|e| e.to_string())?;
+                                    select_matching_display_mode(display.id(), mode);
+                                    if let Some(guard) = main_display_guard.as_mut() {
+                                        guard.retarget(&display);
+                                    } else {
+                                        main_display_guard = MainDisplayGuard::promote(&display);
+                                    }
+                                    let mut stream = DisplayStream::new(display.id(), scfg)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    stream.resume().await.map_err(|e| e.to_string())?;
+                                    let bounds = display_bounds(&display, mode);
+                                    let frames: FrameStream = Box::pin(stream.frames());
+                                    active_display = Some(display);
+                                    active_stream = Some(stream);
+                                    Ok::<_, String>((bounds, frames))
+                                }
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    (Err(err), _) | (_, Err(err)) => Err(err),
+                };
 
                 match outcome {
                     Ok((bounds, frames)) => {
                         if let Some(observer) = cursor_observer.as_mut() {
                             observer.set_bounds(bounds);
+                        } else {
+                            cursor_observer = Some(MacCursorObserver::new(bounds));
                         }
                         let _ = reply.send(Ok((bounds, frames))).await;
                     }
@@ -183,6 +406,7 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
             }
             MainThreadDisplayCommand::Stop => {
                 active_stream = None;
+                main_display_guard = None;
                 active_display = None;
                 cursor_observer = None;
             }
@@ -215,34 +439,76 @@ enum PipelineEvent {
     Failed(String),
 }
 
-/// Accepts incoming Skyzen WebTransport sessions and serves one authenticated
-/// remote desktop session at a time until `stop_rx` fires.
+/// Accepts incoming Skyzen WebTransport sessions concurrently so a newly
+/// authenticated client immediately takes over from a stale or half-open
+/// previous session without waiting for QUIC idle timeout.
 pub async fn run_accept_loop(
     server: HostWebTransportServer,
     display_tx: Sender<MainThreadDisplayCommand>,
     stop_rx: Receiver<()>,
 ) {
+    let (auth_tx, auth_rx) = bounded::<(HostSession<HostWebTransport>, DisplayMode, u64)>(4);
+    let mut active_session: Option<(Sender<()>, Receiver<()>)> = None;
+
     loop {
         let stop_fut = stop_rx.recv().fuse();
         let accept_fut = server.accept_transport().fuse();
-        futures_util::pin_mut!(stop_fut, accept_fut);
+        let auth_fut = auth_rx.recv().fuse();
+        futures_util::pin_mut!(stop_fut, accept_fut, auth_fut);
 
-        let transport = futures_util::select! {
+        futures_util::select! {
             _ = stop_fut => break,
             res = accept_fut => match res {
-                Ok(transport) => transport,
+                Ok(transport) => {
+                    let leaf_sha256 = server.leaf_cert_sha256();
+                    let tx = auth_tx.clone();
+                    waterui::task::spawn(async move {
+                        if let Some(authed) = authenticate_session(transport, leaf_sha256).await {
+                            let _ = tx.send(authed).await;
+                        }
+                    })
+                    .detach();
+                }
                 Err(err) => {
                     tracing::debug!(%err, "WebTransport accept loop ending");
                     break;
                 }
             },
-        };
-
-        let leaf_sha256 = server.leaf_cert_sha256();
-        serve_one_session(transport, leaf_sha256, &display_tx, &stop_rx).await;
-        let _ = display_tx.send(MainThreadDisplayCommand::Stop).await;
+            res = auth_fut => {
+                let Ok((host, active_display, initial_bitrate)) = res else {
+                    break;
+                };
+                if let Some((preempt_tx, done_rx)) = active_session.take() {
+                    let _ = preempt_tx.try_send(());
+                    let _ = done_rx.recv().await;
+                }
+                let (preempt_tx, preempt_rx) = bounded::<()>(1);
+                let (done_tx, done_rx) = bounded::<()>(1);
+                let session_display_tx = display_tx.clone();
+                let session_stop_rx = stop_rx.clone();
+                waterui::task::spawn(async move {
+                    stream_authenticated_session(
+                        host,
+                        active_display,
+                        initial_bitrate,
+                        &session_display_tx,
+                        &session_stop_rx,
+                        &preempt_rx,
+                    )
+                    .await;
+                    let _ = session_display_tx.send(MainThreadDisplayCommand::Stop).await;
+                    let _ = done_tx.try_send(());
+                })
+                .detach();
+                active_session = Some((preempt_tx, done_rx));
+            }
+        }
     }
 
+    if let Some((preempt_tx, done_rx)) = active_session.take() {
+        let _ = preempt_tx.try_send(());
+        let _ = done_rx.recv().await;
+    }
     let _ = display_tx.send(MainThreadDisplayCommand::Stop).await;
     let shutdown = server.shutdown().await;
     tracing::info!(
@@ -251,18 +517,16 @@ pub async fn run_accept_loop(
     );
 }
 
-async fn serve_one_session(
+async fn authenticate_session(
     transport: HostWebTransport,
     leaf_cert_sha256: [u8; 32],
-    display_tx: &Sender<MainThreadDisplayCommand>,
-    stop_rx: &Receiver<()>,
-) {
+) -> Option<(HostSession<HostWebTransport>, DisplayMode, u64)> {
     let store_path = match HostCredentialStore::default_path() {
         Ok(path) => path,
         Err(err) => {
             tracing::error!(%err, "unable to resolve host Passkey store path");
             transport.close(1011, "credential store unavailable");
-            return;
+            return None;
         }
     };
     let mut store = match HostCredentialStore::load(&store_path) {
@@ -270,7 +534,7 @@ async fn serve_one_session(
         Err(err) => {
             tracing::error!(%err, "unable to load host Passkey store");
             transport.close(1011, "credential store unreadable");
-            return;
+            return None;
         }
     };
     let host_nonce = match generate_host_nonce() {
@@ -278,7 +542,7 @@ async fn serve_one_session(
         Err(err) => {
             tracing::error!(%err, "failed to generate session nonce");
             transport.close(1011, "rng unavailable");
-            return;
+            return None;
         }
     };
 
@@ -301,7 +565,7 @@ async fn serve_one_session(
         Ok(session) => session,
         Err(err) => {
             tracing::error!(%err, "failed to initialize HostSession");
-            return;
+            return None;
         }
     };
 
@@ -310,13 +574,24 @@ async fn serve_one_session(
         Err(err) => {
             tracing::warn!(%err, "client Passkey handshake failed");
             host.transport_mut().close(1008, "authentication failed");
-            return;
+            return None;
         }
     };
     if let Err(err) = store.save(&store_path) {
         tracing::error!(%err, "failed to persist updated Passkey sign_count");
     }
 
+    Some((host, active_display, initial_bitrate))
+}
+
+async fn stream_authenticated_session(
+    mut host: HostSession<HostWebTransport>,
+    active_display: DisplayMode,
+    initial_bitrate: u64,
+    display_tx: &Sender<MainThreadDisplayCommand>,
+    stop_rx: &Receiver<()>,
+    preempt_rx: &Receiver<()>,
+) {
     let (start_reply_tx, start_reply_rx) = bounded(1);
     if display_tx
         .send(MainThreadDisplayCommand::Start {
@@ -386,14 +661,23 @@ async fn serve_one_session(
 
     loop {
         let stop_fut = stop_rx.recv().fuse();
+        let preempt_fut = preempt_rx.recv().fuse();
         let dgram_fut = dgram_rx.recv().fuse();
         let ctrl_fut = ctrl_rx.recv().fuse();
         let ev_fut = ev_rx.recv().fuse();
         let cursor_fut = cursor_rx.recv().fuse();
-        futures_util::pin_mut!(stop_fut, dgram_fut, ctrl_fut, ev_fut, cursor_fut);
+        futures_util::pin_mut!(
+            stop_fut,
+            preempt_fut,
+            dgram_fut,
+            ctrl_fut,
+            ev_fut,
+            cursor_fut
+        );
 
         futures_util::select! {
             _ = stop_fut => break,
+            _ = preempt_fut => break,
             res = dgram_fut => {
                 let Ok(bytes) = res else {
                     break;
@@ -621,6 +905,10 @@ async fn run_encode_worker(
                 let Some(frame) = maybe_frame else {
                     break;
                 };
+                if frame.width() != mode.pixel_width || frame.height() != mode.pixel_height {
+                    // Discard stale pre-resize buffers queued before `update_config` completed.
+                    continue;
+                }
                 match encoder.encode_pixel_buffer(&frame, force_keyframe) {
                     Ok(encoded) => {
                         force_keyframe = false;

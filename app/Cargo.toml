@@ -28,7 +28,7 @@ waterkit-codec = { workspace = true, features = ["gpu"] }
 waterkit-fs.workspace = true
 waterkit-passkey.workspace = true
 waterkit-video-core.workspace = true
-waterui = { workspace = true, features = ["gpu", "text-field", "toggle"] }
+waterui = { workspace = true, features = ["gpu", "navigation", "text-field", "toggle"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-io.workspace = true

@@ -218,7 +218,8 @@ mod tests {
             origin_y: 0.0,
             width_pt: 1376.0,
             height_pt: 1032.0,
-            scale_factor: 2.0,
+            stream_width_px: 2752.0,
+            stream_height_px: 2064.0,
         }
     }
 

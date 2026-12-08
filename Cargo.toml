@@ -182,8 +182,8 @@ waterkit-passkey = { version = "0.3", default-features = false }
 waterkit-screen = { version = "0.3", default-features = false, features = ["display-stream"] }
 waterkit-video-core = { default-features = false , version = "0.3.0" }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDictionary", "NSGeometry", "NSString"] }
 
 serde = { version = "1", default-features = false, features = ["derive", "std"] }

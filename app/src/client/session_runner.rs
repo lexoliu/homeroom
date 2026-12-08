@@ -160,6 +160,8 @@ pub struct StartedClientSession {
     pub handle: ActiveClientHandle,
     /// Channel delivering local cursor overlay updates for UI rendering.
     pub cursor_rx: Receiver<Option<RenderedCursor>>,
+    /// Fires once when the underlying WebTransport session ends or drops.
+    pub session_closed_rx: Receiver<()>,
 }
 
 /// Connects to `host` on `port` over WebTransport, completes Passkey `CertBound`
@@ -246,6 +248,8 @@ pub async fn connect_and_start(
         resize_drain: resize_rx.clone(),
     };
 
+    let (closed_tx, session_closed_rx) = bounded::<()>(1);
+
     // Spawn concurrent background session loops on WaterUI's multithreaded pool.
     waterui::task::spawn(async move {
         let mut transport = session.into_transport();
@@ -264,20 +268,30 @@ pub async fn connect_and_start(
             asset_rx,
             cursor_tx,
             ctrl_tx_for_datagrams,
-        );
-        let input_send_loop = run_input_send_loop(raw_out, input_rx);
-        let uni_accept_loop = run_cursor_asset_loop(raw_uni, asset_tx);
-        let resize_loop = run_resize_debounce_loop(resize_rx, ctrl_tx_for_resize);
-        let control_loop = run_control_loop(&mut transport, control_rx, codec_tx, ctrl_tx_for_ctrl);
-
-        futures_util::future::join5(
+        )
+        .fuse();
+        let input_send_loop = run_input_send_loop(raw_out, input_rx).fuse();
+        let uni_accept_loop = run_cursor_asset_loop(raw_uni, asset_tx).fuse();
+        let resize_loop = run_resize_debounce_loop(resize_rx, ctrl_tx_for_resize).fuse();
+        let control_loop =
+            run_control_loop(&mut transport, control_rx, codec_tx, ctrl_tx_for_ctrl).fuse();
+        futures_util::pin_mut!(
             datagram_loop,
             input_send_loop,
             uni_accept_loop,
             resize_loop,
-            control_loop,
-        )
-        .await;
+            control_loop
+        );
+
+        futures_util::select! {
+            () = datagram_loop => {}
+            () = control_loop => {}
+            () = input_send_loop => {}
+            () = uni_accept_loop => {}
+            () = resize_loop => {}
+        }
+        wt_session.close(0, "session ended");
+        let _ = closed_tx.try_send(());
     })
     .detach();
 
@@ -286,6 +300,7 @@ pub async fn connect_and_start(
         video_source,
         handle,
         cursor_rx,
+        session_closed_rx,
     })
 }
 
@@ -357,7 +372,13 @@ async fn run_control_loop(
             }
         }
     };
-    futures_util::future::join(send_task, recv_task).await;
+    let send_task = send_task.fuse();
+    let recv_task = recv_task.fuse();
+    futures_util::pin_mut!(send_task, recv_task);
+    futures_util::select! {
+        () = send_task => {}
+        () = recv_task => {}
+    }
 }
 
 async fn run_resize_debounce_loop(
