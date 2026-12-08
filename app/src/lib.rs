@@ -172,6 +172,7 @@ enum ClientScreenState {
         dns_name: Str,
     },
     Connected {
+        generation: u64,
         display_name: Str,
         hdr_pq: bool,
         handle: ActiveClientHandle,
@@ -322,12 +323,34 @@ impl ClientController {
             );
             match outcome {
                 Ok(started) if still_current => {
+                    let closed_rx = started.session_closed_rx;
+                    let disconnect_controller = controller.clone();
+                    let disconnected_label = display_name;
                     controller.screen.set(ClientScreenState::Connected {
+                        generation,
                         display_name: display_label,
                         hdr_pq: started.active_display.hdr_pq,
                         handle: started.handle,
                         source: Rc::new(RefCell::new(Some(started.video_source))),
                     });
+                    spawn_local(async move {
+                        let _ = closed_rx.recv().await;
+                        let same_session = matches!(
+                            disconnect_controller.screen.snapshot(),
+                            ClientScreenState::Connected {
+                                generation: active,
+                                ..
+                            } if active == generation
+                        );
+                        if same_session {
+                            disconnect_controller.notice.set(Some(Str::from(format!(
+                                "Disconnected from {disconnected_label}."
+                            ))));
+                            disconnect_controller.screen.set(ClientScreenState::Devices);
+                            disconnect_controller.refresh_device_reachability();
+                        }
+                    })
+                    .detach();
                 }
                 Ok(started) => {
                     started.handle.disconnect();
@@ -1537,6 +1560,7 @@ fn main() -> impl View {
             hdr_pq,
             handle,
             source,
+            ..
         } => AnyView::new(connected_view(
             display_name,
             hdr_pq,

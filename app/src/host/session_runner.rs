@@ -93,6 +93,102 @@ fn display_bounds(display: &VirtualDisplay) -> DisplayBounds {
     }
 }
 
+/// Promotes a virtual display to be macOS's primary (`main`) display at global
+/// origin `(0, 0)` while a remote session is active so the Dock, Spotlight, and
+/// newly launched applications appear on the streamed display, and restores the
+/// previous primary display on drop.
+struct MainDisplayGuard {
+    previous_main: u32,
+}
+
+impl MainDisplayGuard {
+    fn promote(display: &VirtualDisplay) -> Option<Self> {
+        let target_id = display.id();
+        let previous_main = objc2_core_graphics::CGMainDisplayID();
+        if previous_main == target_id {
+            return None;
+        }
+        let width_pt = display.bounds().width().round();
+        #[allow(clippy::cast_possible_truncation)]
+        let sibling_x = width_pt.clamp(1.0, f64::from(i32::MAX)) as i32;
+        if let Err(err) = configure_main_display(target_id, Some((previous_main, sibling_x))) {
+            tracing::warn!(%err, target_id, previous_main, "failed to promote virtual display to main");
+            return None;
+        }
+        Some(Self { previous_main })
+    }
+
+    fn retarget(&mut self, display: &VirtualDisplay) {
+        let target_id = display.id();
+        if objc2_core_graphics::CGMainDisplayID() == target_id {
+            return;
+        }
+        let width_pt = display.bounds().width().round();
+        #[allow(clippy::cast_possible_truncation)]
+        let sibling_x = width_pt.clamp(1.0, f64::from(i32::MAX)) as i32;
+        if let Err(err) = configure_main_display(target_id, Some((self.previous_main, sibling_x))) {
+            tracing::warn!(%err, target_id, "failed to re-promote recreated virtual display to main");
+        }
+    }
+}
+
+impl Drop for MainDisplayGuard {
+    fn drop(&mut self) {
+        if self.previous_main != 0
+            && objc2_core_graphics::CGMainDisplayID() != self.previous_main
+            && let Err(err) = configure_main_display(self.previous_main, None)
+        {
+            tracing::debug!(%err, previous_main = self.previous_main, "failed to restore previous main display");
+        }
+    }
+}
+
+fn configure_main_display(main_id: u32, sibling: Option<(u32, i32)>) -> Result<(), String> {
+    use std::ptr;
+
+    use objc2_core_graphics::{
+        CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
+        CGConfigureDisplayOrigin, CGConfigureOption, CGDisplayConfigRef, CGError,
+    };
+
+    let mut cfg: CGDisplayConfigRef = ptr::null_mut();
+    // SAFETY: `cfg` is a valid out-pointer for CoreGraphics display configuration.
+    let begin = unsafe { CGBeginDisplayConfiguration(&raw mut cfg) };
+    if begin != CGError::Success {
+        return Err(format!("CGBeginDisplayConfiguration failed: {begin:?}"));
+    }
+    // SAFETY: `cfg` was initialized by `CGBeginDisplayConfiguration`.
+    let set_main = unsafe { CGConfigureDisplayOrigin(cfg, main_id, 0, 0) };
+    if set_main != CGError::Success {
+        // SAFETY: `cfg` is active and not yet completed.
+        unsafe { CGCancelDisplayConfiguration(cfg) };
+        return Err(format!(
+            "CGConfigureDisplayOrigin(main) failed: {set_main:?}"
+        ));
+    }
+    if let Some((sibling_id, sibling_x)) = sibling
+        && sibling_id != 0
+        && sibling_id != main_id
+    {
+        // SAFETY: `cfg` is active and placing the prior main beside `(0, 0)` avoids overlap.
+        let set_sib = unsafe { CGConfigureDisplayOrigin(cfg, sibling_id, sibling_x, 0) };
+        if set_sib != CGError::Success {
+            tracing::debug!(
+                ?set_sib,
+                sibling_id,
+                "unable to offset previous main display"
+            );
+        }
+    }
+    // SAFETY: `cfg` is active; completing consumes it for this login session.
+    let done = unsafe { CGCompleteDisplayConfiguration(cfg, CGConfigureOption::ForSession) };
+    if done == CGError::Success {
+        Ok(())
+    } else {
+        Err(format!("CGCompleteDisplayConfiguration failed: {done:?}"))
+    }
+}
+
 /// Runs on the macOS main thread (`waterui::task::spawn_local`) so `DisplayHost`
 /// (`MainThreadMarker`) and AppKit cursor sampling never touch a worker thread.
 pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCommand>) {
@@ -103,12 +199,14 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
     let mut display_host = DisplayHost::new(mtm);
     let mut active_display: Option<VirtualDisplay> = None;
     let mut active_stream: Option<DisplayStream> = None;
+    let mut main_display_guard: Option<MainDisplayGuard> = None;
     let mut cursor_observer: Option<MacCursorObserver> = None;
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
             MainThreadDisplayCommand::Start { mode, reply } => {
                 active_stream = None;
+                main_display_guard = None;
                 active_display = None;
                 cursor_observer = None;
 
@@ -118,6 +216,7 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                             .map_err(|err| err.to_string())?;
                     let display =
                         VirtualDisplay::new(&vcfg, &mut display_host).map_err(|e| e.to_string())?;
+                    let guard = MainDisplayGuard::promote(&display);
                     let scfg = display_mode_to_stream_config(mode).map_err(|e| e.to_string())?;
                     let mut stream = DisplayStream::new(display.id(), scfg)
                         .await
@@ -125,14 +224,15 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                     stream.resume().await.map_err(|e| e.to_string())?;
                     let bounds = display_bounds(&display);
                     let frames: FrameStream = Box::pin(stream.frames());
-                    Ok::<_, String>((display, stream, bounds, frames))
+                    Ok::<_, String>((display, stream, guard, bounds, frames))
                 }
                 .await;
 
                 match outcome {
-                    Ok((display, stream, bounds, frames)) => {
+                    Ok((display, stream, guard, bounds, frames)) => {
                         active_display = Some(display);
                         active_stream = Some(stream);
+                        main_display_guard = guard;
                         cursor_observer = Some(MacCursorObserver::new(bounds));
                         let _ = reply.send(Ok((bounds, frames))).await;
                     }
@@ -142,30 +242,78 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
                 }
             }
             MainThreadDisplayCommand::Reconfigure { mode, reply } => {
-                let outcome = async {
-                    let display = active_display
-                        .as_mut()
-                        .ok_or_else(|| "virtual display not started".to_owned())?;
-                    let stream = active_stream
-                        .as_mut()
-                        .ok_or_else(|| "display stream not started".to_owned())?;
-                    let vmode = display_mode_to_virtual_mode(mode).map_err(|e| e.to_string())?;
-                    display.apply_mode(vmode).map_err(|e| e.to_string())?;
-                    let scfg = display_mode_to_stream_config(mode).map_err(|e| e.to_string())?;
-                    stream
-                        .update_config(scfg)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let bounds = display_bounds(display);
-                    let frames: FrameStream = Box::pin(stream.frames());
-                    Ok::<_, String>((bounds, frames))
-                }
-                .await;
+                let vmode_res = display_mode_to_virtual_mode(mode).map_err(|e| e.to_string());
+                let scfg_res = display_mode_to_stream_config(mode).map_err(|e| e.to_string());
+                let outcome = match (vmode_res, scfg_res) {
+                    (Ok(vmode), Ok(scfg)) => {
+                        let needs_recreate = match active_display.as_mut() {
+                            Some(display) => match display.apply_mode(vmode) {
+                                Ok(()) => Ok(false),
+                                Err(waterkit_automation::Error::ExceedsMaxPixels { .. }) => {
+                                    Ok(true)
+                                }
+                                Err(err) => Err(err.to_string()),
+                            },
+                            None => Err("virtual display not started".to_owned()),
+                        };
+                        match needs_recreate {
+                            Ok(false) => {
+                                if let (Some(display), Some(stream)) =
+                                    (active_display.as_ref(), active_stream.as_mut())
+                                {
+                                    match stream.update_config(scfg).await {
+                                        Ok(()) => {
+                                            let bounds = display_bounds(display);
+                                            let frames: FrameStream = Box::pin(stream.frames());
+                                            Ok((bounds, frames))
+                                        }
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                } else {
+                                    Err("display stream not started".to_owned())
+                                }
+                            }
+                            Ok(true) => {
+                                active_stream = None;
+                                active_display = None;
+                                async {
+                                    let vcfg = display_mode_to_virtual_config(
+                                        "Home Room",
+                                        VIRTUAL_DISPLAY_SERIAL,
+                                        mode,
+                                    )
+                                    .map_err(|err| err.to_string())?;
+                                    let display = VirtualDisplay::new(&vcfg, &mut display_host)
+                                        .map_err(|e| e.to_string())?;
+                                    if let Some(guard) = main_display_guard.as_mut() {
+                                        guard.retarget(&display);
+                                    } else {
+                                        main_display_guard = MainDisplayGuard::promote(&display);
+                                    }
+                                    let mut stream = DisplayStream::new(display.id(), scfg)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    stream.resume().await.map_err(|e| e.to_string())?;
+                                    let bounds = display_bounds(&display);
+                                    let frames: FrameStream = Box::pin(stream.frames());
+                                    active_display = Some(display);
+                                    active_stream = Some(stream);
+                                    Ok::<_, String>((bounds, frames))
+                                }
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    (Err(err), _) | (_, Err(err)) => Err(err),
+                };
 
                 match outcome {
                     Ok((bounds, frames)) => {
                         if let Some(observer) = cursor_observer.as_mut() {
                             observer.set_bounds(bounds);
+                        } else {
+                            cursor_observer = Some(MacCursorObserver::new(bounds));
                         }
                         let _ = reply.send(Ok((bounds, frames))).await;
                     }
@@ -183,6 +331,7 @@ pub async fn run_main_thread_display_actor(cmd_rx: Receiver<MainThreadDisplayCom
             }
             MainThreadDisplayCommand::Stop => {
                 active_stream = None;
+                main_display_guard = None;
                 active_display = None;
                 cursor_observer = None;
             }
@@ -621,6 +770,10 @@ async fn run_encode_worker(
                 let Some(frame) = maybe_frame else {
                     break;
                 };
+                if frame.width() != mode.pixel_width || frame.height() != mode.pixel_height {
+                    // Discard stale pre-resize buffers queued before `update_config` completed.
+                    continue;
+                }
                 match encoder.encode_pixel_buffer(&frame, force_keyframe) {
                     Ok(encoded) => {
                         force_keyframe = false;
