@@ -26,6 +26,8 @@ waterkit-video-core.workspace = true
 waterui = { workspace = true, features = ["gpu", "text-field", "toggle"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-io.workspace = true
+futures-lite.workspace = true
 zenwave = { workspace = true, features = ["std", "hyper-backend", "rustls-ring", "webtransport"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
@@ -37,7 +39,6 @@ zenwave = { workspace = true, features = ["webtransport"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
 futures-core.workspace = true
-futures-lite.workspace = true
 getrandom.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true

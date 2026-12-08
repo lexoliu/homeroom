@@ -191,6 +191,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["attributes", "std"] }
 async-channel = { version = "2.5", default-features = false }
+async-io = { version = "2.6", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = { version = "1.12", default-features = false, features = ["std"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
