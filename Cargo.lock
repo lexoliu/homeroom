@@ -2364,6 +2364,7 @@ name = "homeroom-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "base64 0.23.1",
  "bytes",
  "dirs",

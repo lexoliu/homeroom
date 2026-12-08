@@ -1,10 +1,11 @@
-//! Probing this Mac's Tailscale coordinates through the Tailscale CLI bundled
-//! in `/Applications/Tailscale.app`.
+//! Probing this Mac's Tailscale coordinates and discovering other Macs on the
+//! tailnet through the Tailscale CLI bundled in `/Applications/Tailscale.app`.
 //!
-//! The GUI app ships a CLI at a well-known path that reports this node's
-//! MagicDNS name and tailnet addresses as JSON. Everything here is blocking I/O;
-//! callers run it on a background executor.
+//! The GUI app ships a dual-mode GUI/CLI binary at a well-known path that
+//! switches into CLI mode when `TERM` is set and reports tailnet state as JSON.
+//! Everything here is blocking I/O; callers run it on a background executor.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
@@ -25,10 +26,32 @@ const TAILSCALE_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscal
 /// This Mac's reachability inside the tailnet, as `tailscale status` sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailnetSelf {
+    /// Friendly device name reported by Tailscale (e.g. `Lexo's Mac mini`).
+    pub host_name: String,
     /// MagicDNS name without the FQDN trailing dot, e.g. `mac.tail-abc.ts.net`.
     pub dns_name: HostName,
     /// This node's tailnet IPv4 address, the `100.x.y.z` clients dial.
     pub tailnet_ipv4: Ipv4Addr,
+}
+
+/// Another macOS peer on the same tailnet discovered from `tailscale status --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailnetPeer {
+    /// Friendly device name reported by Tailscale (e.g. `Lexo's Mac mini`).
+    pub host_name: String,
+    /// MagicDNS name without the trailing dot.
+    pub dns_name: HostName,
+    /// Whether Tailscale currently reports the peer as online.
+    pub online: bool,
+}
+
+/// Combined snapshot of this Mac and other macOS peers on the tailnet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailnetSnapshot {
+    /// Coordinates for this Mac.
+    pub this_mac: TailnetSelf,
+    /// Other macOS devices on the same tailnet, sorted online-first then by name.
+    pub mac_peers: Vec<TailnetPeer>,
 }
 
 /// Why this Mac's Tailscale coordinates cannot be shown.
@@ -36,16 +59,13 @@ pub struct TailnetSelf {
 #[non_exhaustive]
 pub enum TailscaleError {
     /// `/Applications/Tailscale.app` is not installed.
-    #[error(
-        "Tailscale is not installed: `{path}` does not exist. \
-         Install Tailscale for macOS and sign in to your tailnet."
-    )]
+    #[error("Tailscale is not installed. Install Tailscale for macOS and sign in.")]
     CliMissing {
         /// The expected CLI location.
         path: &'static str,
     },
     /// The CLI exists but could not be executed.
-    #[error("failed to run `{path}`: {source}")]
+    #[error("Could not run Tailscale: {source}")]
     SpawnFailed {
         /// The CLI location that failed.
         path: &'static str,
@@ -53,7 +73,7 @@ pub enum TailscaleError {
         source: io::Error,
     },
     /// `tailscale status` itself reported failure.
-    #[error("`tailscale status` failed ({status}): {stderr}")]
+    #[error("Tailscale returned an error ({status}): {stderr}")]
     StatusFailed {
         /// The process exit status.
         status: ExitStatus,
@@ -61,37 +81,32 @@ pub enum TailscaleError {
         stderr: String,
     },
     /// The JSON output did not match the schema we read.
-    #[error("`tailscale status --json` returned malformed output: {source}")]
+    #[error("Tailscale returned an unexpected response: {source}")]
     MalformedJson {
         /// The deserialization error.
         source: serde_json::Error,
     },
     /// The daemon answered but is not in `Running` state.
-    #[error(
-        "Tailscale is not running (backend state `{state}`): \
-         open Tailscale and connect to your tailnet."
-    )]
+    #[error("Tailscale is turned off ({state}). Open Tailscale to connect.")]
     NotRunning {
         /// The reported `BackendState` value.
         state: String,
     },
     /// The `Self` node carried no MagicDNS name.
-    #[error(
-        "`tailscale status` reports no MagicDNS name for this Mac: enable MagicDNS in your tailnet DNS settings."
-    )]
+    #[error("Enable MagicDNS in your Tailscale admin console to share this Mac.")]
     NoDnsName,
     /// The `Self` node carried an invalid MagicDNS name.
-    #[error("`tailscale status` reported an invalid MagicDNS name: {source}")]
+    #[error("Tailscale reported an invalid MagicDNS name: {source}")]
     InvalidDnsName {
         /// Validation failure from [`HostName::parse`].
         #[from]
         source: HostNameError,
     },
     /// The `Self` node carried no tailnet IPv4.
-    #[error("`tailscale status` reports no tailnet IPv4 address for this Mac.")]
+    #[error("Tailscale has not assigned an IPv4 address to this Mac yet.")]
     NoIpv4,
     /// `tailscale cert` failed to provision a TLS certificate for this MagicDNS name.
-    #[error("`tailscale cert` failed ({status}): {stderr}")]
+    #[error("Could not provision a Tailscale HTTPS certificate ({status}): {stderr}")]
     CertFailed {
         /// Exit status from `tailscale cert`.
         status: ExitStatus,
@@ -120,46 +135,55 @@ struct StatusOutput {
     backend_state: String,
     #[serde(rename = "Self")]
     self_node: Option<SelfNode>,
+    #[serde(rename = "Peer", default)]
+    peers: BTreeMap<String, PeerNode>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SelfNode {
+    #[serde(rename = "HostName", default)]
+    host_name: String,
     #[serde(rename = "DNSName")]
     dns_name: String,
     #[serde(rename = "TailscaleIPs")]
     tailscale_ips: Vec<String>,
 }
 
-/// Queries `tailscale status --json` for this node's MagicDNS name and IPv4.
+#[derive(Debug, Deserialize)]
+struct PeerNode {
+    #[serde(rename = "HostName", default)]
+    host_name: String,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
+    #[serde(rename = "Online", default)]
+    online: bool,
+}
+
+/// Builds a [`Command`] for the bundled Tailscale CLI.
 ///
-/// # Errors
-///
-/// Fails with a descriptive [`TailscaleError`] when Tailscale is missing,
-/// stopped, or reports incomplete coordinates; there is intentionally no
-/// fallback source.
-#[instrument]
-pub fn self_status() -> Result<TailnetSelf, TailscaleError> {
-    if !Path::new(TAILSCALE_CLI).exists() {
-        return Err(TailscaleError::CliMissing {
-            path: TAILSCALE_CLI,
-        });
-    }
-    let output = Command::new(TAILSCALE_CLI)
-        .args(["status", "--json"])
-        .output()
-        .map_err(|source| TailscaleError::SpawnFailed {
-            path: TAILSCALE_CLI,
-            source,
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(TailscaleError::StatusFailed {
-            status: output.status,
-            stderr,
-        });
-    }
-    let status: StatusOutput = serde_json::from_slice(&output.stdout)
-        .map_err(|source| TailscaleError::MalformedJson { source })?;
+/// `/Applications/Tailscale.app/Contents/MacOS/Tailscale` is a dual-mode
+/// GUI/CLI binary that inspects `TERM` to decide whether to run as a CLI tool.
+/// macOS LaunchServices launches GUI apps without `TERM`, which otherwise
+/// causes Tailscale to attempt a second GUI launch, log `CLIError error 3` to
+/// stderr, and exit 0 with empty stdout.
+fn tailscale_command() -> Command {
+    let mut cmd = Command::new(TAILSCALE_CLI);
+    cmd.env("TERM", "dumb");
+    cmd
+}
+
+/// Opens the Tailscale macOS application so the user can sign in or connect.
+pub fn open_tailscale_app() {
+    let _ = Command::new("/usr/bin/open")
+        .args(["-a", "Tailscale"])
+        .spawn();
+}
+
+fn parse_status_json(bytes: &[u8]) -> Result<TailnetSnapshot, TailscaleError> {
+    let status: StatusOutput =
+        serde_json::from_slice(bytes).map_err(|source| TailscaleError::MalformedJson { source })?;
     debug!(state = %status.backend_state, "tailscale backend state");
     if status.backend_state != "Running" {
         return Err(TailscaleError::NotRunning {
@@ -178,10 +202,102 @@ pub fn self_status() -> Result<TailnetSelf, TailscaleError> {
         .iter()
         .find_map(|ip| ip.parse::<Ipv4Addr>().ok())
         .ok_or(TailscaleError::NoIpv4)?;
-    Ok(TailnetSelf {
-        dns_name,
-        tailnet_ipv4,
+    let host_name = if self_node.host_name.trim().is_empty() {
+        dns_name.as_str().to_owned()
+    } else {
+        self_node.host_name.trim().to_owned()
+    };
+
+    let mut mac_peers: Vec<TailnetPeer> = status
+        .peers
+        .into_values()
+        .filter(|peer| peer.os.eq_ignore_ascii_case("macos"))
+        .filter_map(|peer| {
+            let parsed_dns = HostName::parse(&peer.dns_name).ok()?;
+            if parsed_dns == dns_name {
+                return None;
+            }
+            let display = if peer.host_name.trim().is_empty() {
+                parsed_dns.as_str().to_owned()
+            } else {
+                peer.host_name.trim().to_owned()
+            };
+            Some(TailnetPeer {
+                host_name: display,
+                dns_name: parsed_dns,
+                online: peer.online,
+            })
+        })
+        .collect();
+
+    mac_peers.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.host_name.to_lowercase().cmp(&b.host_name.to_lowercase()))
+    });
+
+    Ok(TailnetSnapshot {
+        this_mac: TailnetSelf {
+            host_name,
+            dns_name,
+            tailnet_ipv4,
+        },
+        mac_peers,
     })
+}
+
+/// Queries `tailscale status --json` for this Mac's coordinates and other
+/// macOS peers on the tailnet.
+///
+/// # Errors
+///
+/// Fails with a descriptive [`TailscaleError`] when Tailscale is missing,
+/// stopped, or reports incomplete coordinates.
+#[instrument]
+pub fn tailnet_snapshot() -> Result<TailnetSnapshot, TailscaleError> {
+    if !Path::new(TAILSCALE_CLI).exists() {
+        return Err(TailscaleError::CliMissing {
+            path: TAILSCALE_CLI,
+        });
+    }
+    let output = tailscale_command()
+        .args(["status", "--json"])
+        .output()
+        .map_err(|source| TailscaleError::SpawnFailed {
+            path: TAILSCALE_CLI,
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(TailscaleError::StatusFailed {
+            status: output.status,
+            stderr,
+        });
+    }
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(TailscaleError::StatusFailed {
+            status: output.status,
+            stderr: if stderr.is_empty() {
+                "empty response from Tailscale CLI".to_owned()
+            } else {
+                stderr
+            },
+        });
+    }
+    parse_status_json(&output.stdout)
+}
+
+/// Queries `tailscale status --json` for this node's MagicDNS name and IPv4.
+///
+/// # Errors
+///
+/// Fails with a descriptive [`TailscaleError`] when Tailscale is missing,
+/// stopped, or reports incomplete coordinates; there is intentionally no
+/// fallback source.
+#[instrument]
+pub fn self_status() -> Result<TailnetSelf, TailscaleError> {
+    tailnet_snapshot().map(|snapshot| snapshot.this_mac)
 }
 
 /// Provisions or renews a Let's Encrypt TLS certificate for `dns_name` via
@@ -214,7 +330,7 @@ pub fn provision_tls_cert(
             })?;
         }
     }
-    let output = Command::new(TAILSCALE_CLI)
+    let output = tailscale_command()
         .arg("cert")
         .arg("--cert-file")
         .arg(cert_path)
@@ -290,5 +406,45 @@ mod tests {
         );
         let expected: [u8; 32] = Sha256::digest(leaf_der).into();
         assert_eq!(leaf_cert_sha256_from_pem(&pem).unwrap(), expected);
+    }
+
+    #[test]
+    fn parses_self_and_filters_macos_peers_online_first() {
+        let json = br#"{
+            "BackendState": "Running",
+            "Self": {
+                "HostName": "My MacBook Pro",
+                "DNSName": "mbp.tail123.ts.net.",
+                "TailscaleIPs": ["100.64.0.1", "fd7a:115c::1"]
+            },
+            "Peer": {
+                "k1": {
+                    "HostName": "iPad Pro",
+                    "DNSName": "ipad.tail123.ts.net.",
+                    "OS": "iOS",
+                    "Online": true
+                },
+                "k2": {
+                    "HostName": "Studio Mac",
+                    "DNSName": "studio.tail123.ts.net.",
+                    "OS": "macOS",
+                    "Online": false
+                },
+                "k3": {
+                    "HostName": "Mac mini",
+                    "DNSName": "mini.tail123.ts.net.",
+                    "OS": "macOS",
+                    "Online": true
+                }
+            }
+        }"#;
+        let snapshot = parse_status_json(json).expect("valid status json");
+        assert_eq!(snapshot.this_mac.host_name, "My MacBook Pro");
+        assert_eq!(snapshot.this_mac.dns_name.as_str(), "mbp.tail123.ts.net");
+        assert_eq!(snapshot.mac_peers.len(), 2);
+        assert_eq!(snapshot.mac_peers[0].host_name, "Mac mini");
+        assert!(snapshot.mac_peers[0].online);
+        assert_eq!(snapshot.mac_peers[1].host_name, "Studio Mac");
+        assert!(!snapshot.mac_peers[1].online);
     }
 }

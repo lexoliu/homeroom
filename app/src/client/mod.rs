@@ -3,6 +3,7 @@
 //! encoding.
 
 pub mod cursor;
+pub mod discovery;
 pub mod input;
 pub mod passkey;
 pub mod session_runner;

@@ -1,12 +1,13 @@
-//! Home Room: unified remote desktop application over Tailscale WebTransport
-//! with Passkey authentication, 10-bit PQ HDR HEVC Main10 zero-copy streaming,
-//! and low-latency input forwarding.
+//! Home Room: remote desktop application over Tailscale WebTransport with
+//! Passkey authentication, 10-bit PQ HDR HEVC Main10 zero-copy streaming, and
+//! low-latency input forwarding.
 //!
-//! On macOS, Home Room runs both the Host server (serving this Mac over
-//! Tailscale via an embedded Skyzen WebTransport server and HDR virtual
-//! display) and the Client (connecting out to another Mac). On iPadOS, iOS,
-//! and other platforms, it runs the Client directly.
+//! On macOS, Home Room automatically shares this Mac in the background when
+//! enabled and presents a unified device-first interface for connecting to
+//! other Macs on your tailnet. On iPadOS, iOS, and other platforms, it presents
+//! the same device list for connecting to your Macs.
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -25,10 +26,14 @@ use waterui::preview;
 use waterui::task::spawn_local;
 use waterui::window::Window;
 
+use crate::client::discovery::{
+    DiscoveredPeer, MacEntry, MacReachability, MacSource, SavedMac, default_label_for_host,
+    merge_entries, probe_entries,
+};
 use crate::client::session_runner::{ActiveClientHandle, connect_and_start};
 use crate::client::video::{RemoteDesktopSource, remote_desktop_view};
 
-/// Where the client settings JSON lives inside the app's documents directory.
+/// Settings file stored in the app-private data directory.
 const SETTINGS_FILE: &str = "homeroom.json";
 
 /// Default requested display geometry (13" iPad Pro HiDPI 60 Hz) before the
@@ -38,6 +43,19 @@ const DEFAULT_CLIENT_HEIGHT_PX: u32 = 2064;
 const DEFAULT_CLIENT_SCALE: f32 = 2.0;
 const DEFAULT_CLIENT_REFRESH_HZ: u16 = 60;
 
+/// Status dot RGB colors matching macOS semantic system tones.
+fn color_ready() -> Color {
+    Color::srgb(52, 199, 89)
+}
+
+fn color_warning() -> Color {
+    Color::srgb(255, 159, 10)
+}
+
+fn color_offline() -> Color {
+    Color::srgb(142, 142, 147)
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -46,40 +64,283 @@ const fn default_port() -> u16 {
     DEFAULT_WEBTRANSPORT_PORT
 }
 
-/// Everything the client persists between launches.
-#[derive(Debug, Serialize, Deserialize)]
-struct ClientSettings {
-    /// The validated MagicDNS name of the Mac this client connects to.
+/// Everything Home Room persists between launches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppSettings {
+    /// Legacy single host field kept only to migrate existing `homeroom.json`
+    /// transparently into `saved_hosts`.
+    #[serde(default, skip_serializing)]
     host_name: Option<HostName>,
-    /// WebTransport UDP port on the Mac host (defaults to [`DEFAULT_WEBTRANSPORT_PORT`]).
-    #[serde(default = "default_port")]
+    /// Legacy single port field paired with `host_name`.
+    #[serde(default = "default_port", skip_serializing)]
     port: u16,
+    /// Macs explicitly added or previously connected to, most recent first.
+    #[serde(default)]
+    saved_hosts: Vec<SavedMac>,
     /// Whether to request 10-bit PQ HDR capture and EDR presentation.
     #[serde(default = "default_true")]
     hdr_pq: bool,
+    /// Whether this Mac accepts incoming remote desktop connections.
+    #[serde(default = "default_true")]
+    sharing_enabled: bool,
 }
 
-impl Default for ClientSettings {
+impl Default for AppSettings {
     fn default() -> Self {
         Self {
             host_name: None,
             port: DEFAULT_WEBTRANSPORT_PORT,
+            saved_hosts: Vec::new(),
             hdr_pq: true,
+            sharing_enabled: true,
         }
     }
 }
 
-/// Live connection state rendered by the client view.
+impl AppSettings {
+    fn normalize(mut self) -> Self {
+        if let Some(legacy_host) = self.host_name.take()
+            && !self
+                .saved_hosts
+                .iter()
+                .any(|saved| saved.host_name == legacy_host)
+        {
+            self.saved_hosts.insert(
+                0,
+                SavedMac {
+                    label: default_label_for_host(&legacy_host),
+                    host_name: legacy_host,
+                    port: self.port,
+                },
+            );
+        }
+        self
+    }
+
+    fn remember_host(&mut self, label: String, host_name: HostName, port: u16) {
+        self.saved_hosts.retain(|item| item.host_name != host_name);
+        self.saved_hosts.insert(
+            0,
+            SavedMac {
+                label,
+                host_name,
+                port,
+            },
+        );
+    }
+
+    fn remove_host(&mut self, host_name: &HostName) {
+        self.saved_hosts.retain(|item| &item.host_name != host_name);
+    }
+}
+
+/// Live client session state rendered by the main window.
 #[derive(Clone)]
 enum ClientScreenState {
-    Disconnected,
-    Connecting(Str),
+    Devices,
+    Connecting {
+        generation: u64,
+        display_name: Str,
+        dns_name: Str,
+    },
     Connected {
-        host_label: Str,
+        display_name: Str,
         hdr_pq: bool,
         handle: ActiveClientHandle,
-        source: Rc<std::cell::RefCell<Option<RemoteDesktopSource>>>,
+        source: Rc<RefCell<Option<RemoteDesktopSource>>>,
     },
+}
+
+/// Shared UI state for the device list and connection lifecycle.
+#[derive(Clone)]
+struct ClientController {
+    settings: Rc<RefCell<AppSettings>>,
+    screen: Binding<ClientScreenState>,
+    devices: Binding<Vec<MacEntry>>,
+    hdr_pq: Binding<bool>,
+    notice: Binding<Option<Str>>,
+    add_sheet_open: Binding<bool>,
+    manual_host: Binding<Str>,
+    manual_error: Binding<Option<Str>>,
+    tailnet_peers: Rc<RefCell<Vec<DiscoveredPeer>>>,
+    connect_gen: Rc<Cell<u64>>,
+}
+
+impl ClientController {
+    fn new(settings: AppSettings) -> Self {
+        let hdr_pq = settings.hdr_pq;
+        let initial_devices = merge_entries(&[], &settings.saved_hosts);
+        Self {
+            settings: Rc::new(RefCell::new(settings)),
+            screen: binding(ClientScreenState::Devices),
+            devices: binding(initial_devices),
+            hdr_pq: binding(hdr_pq),
+            notice: binding(None),
+            add_sheet_open: binding(false),
+            manual_host: binding(Str::default()),
+            manual_error: binding(None),
+            tailnet_peers: Rc::new(RefCell::new(Vec::new())),
+            connect_gen: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn persist(&self) {
+        let snapshot = self.settings.borrow().clone();
+        if let Err(error) = persist_settings(&snapshot) {
+            tracing::error!(%error, "failed to persist app settings");
+        }
+    }
+
+    fn update_tailnet_peers(&self, peers: Vec<DiscoveredPeer>) {
+        *self.tailnet_peers.borrow_mut() = peers;
+        self.refresh_device_reachability();
+    }
+
+    fn refresh_device_reachability(&self) {
+        let peers = self.tailnet_peers.borrow().clone();
+        let saved = self.settings.borrow().saved_hosts.clone();
+        let previous = self.devices.snapshot();
+
+        // Preserve previously known reachability while re-probing so cards do
+        // not flicker back to "Checking..." on every periodic refresh.
+        let mut merged = merge_entries(&peers, &saved);
+        for entry in &mut merged {
+            if let Some(prev) = previous.iter().find(|p| p.dns_name == entry.dns_name)
+                && entry.tailscale_online == prev.tailscale_online
+            {
+                entry.reachability = prev.reachability;
+            }
+        }
+        self.devices.set(merged.clone());
+
+        let devices = self.devices.clone();
+        spawn_local(async move {
+            let probed = probe_entries(merged).await;
+            devices.set(probed);
+        })
+        .detach();
+    }
+
+    fn connect_to(&self, display_name: String, host_name: HostName, port: u16) {
+        let hdr_pq = self.hdr_pq.snapshot();
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.hdr_pq = hdr_pq;
+            settings.remember_host(display_name.clone(), host_name.clone(), port);
+        }
+        self.persist();
+        self.notice.set(None);
+        self.add_sheet_open.set(false);
+        self.manual_error.set(None);
+
+        let generation = self.connect_gen.get().wrapping_add(1);
+        self.connect_gen.set(generation);
+
+        let display_label = Str::from(display_name.clone());
+        let dns_label = Str::from(host_name.as_str().to_owned());
+        self.screen.set(ClientScreenState::Connecting {
+            generation,
+            display_name: display_label.clone(),
+            dns_name: dns_label,
+        });
+
+        let requested = DisplayMode {
+            pixel_width: DEFAULT_CLIENT_WIDTH_PX,
+            pixel_height: DEFAULT_CLIENT_HEIGHT_PX,
+            scale_factor: DEFAULT_CLIENT_SCALE,
+            refresh_hz: DEFAULT_CLIENT_REFRESH_HZ,
+            hdr_pq,
+        };
+
+        let controller = self.clone();
+        spawn_local(async move {
+            let outcome = connect_and_start(&host_name, port, requested).await;
+            let still_current = matches!(
+                controller.screen.snapshot(),
+                ClientScreenState::Connecting {
+                    generation: active,
+                    ..
+                } if active == generation
+            );
+            match outcome {
+                Ok(started) if still_current => {
+                    controller.screen.set(ClientScreenState::Connected {
+                        display_name: display_label,
+                        hdr_pq: started.active_display.hdr_pq,
+                        handle: started.handle,
+                        source: Rc::new(RefCell::new(Some(started.video_source))),
+                    });
+                }
+                Ok(started) => {
+                    // User cancelled while connecting; tear down cleanly.
+                    started.handle.disconnect();
+                }
+                Err(error) if still_current => {
+                    tracing::error!(%error, %host_name, "connection failed");
+                    controller
+                        .notice
+                        .set(Some(Str::from(friendly_connection_error(
+                            &display_name,
+                            &error,
+                        ))));
+                    controller.screen.set(ClientScreenState::Devices);
+                    controller.refresh_device_reachability();
+                }
+                Err(_) => {}
+            }
+        })
+        .detach();
+    }
+
+    fn connect_manual(&self) {
+        let raw = self.manual_host.snapshot();
+        match raw.as_str().trim().parse::<HostName>() {
+            Ok(host_name) => {
+                let label = default_label_for_host(&host_name);
+                self.manual_host.set(Str::default());
+                self.connect_to(label, host_name, DEFAULT_WEBTRANSPORT_PORT);
+            }
+            Err(_) => {
+                self.manual_error.set(Some(Str::from(
+                    "Enter a valid Tailscale address, such as mac.tail-abc123.ts.net.",
+                )));
+            }
+        }
+    }
+
+    fn cancel_connecting(&self) {
+        self.connect_gen.set(self.connect_gen.get().wrapping_add(1));
+        self.screen.set(ClientScreenState::Devices);
+        self.refresh_device_reachability();
+    }
+
+    fn remove_saved(&self, host_name: &HostName) {
+        self.settings.borrow_mut().remove_host(host_name);
+        self.persist();
+        self.refresh_device_reachability();
+    }
+}
+
+fn friendly_connection_error(target_name: &str, error: &impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    let lower = raw.to_lowercase();
+    if lower.contains("cancel") {
+        "Passkey sign-in was cancelled.".to_owned()
+    } else if lower.contains("associated") || lower.contains("entitlement") {
+        "Passkey sign-in requires Associated Domains signing for homeroom.lightzen.dev.".to_owned()
+    } else if lower.contains("no credentials") || lower.contains("passkey") {
+        format!(
+            "Passkey verification with {target_name} did not succeed. Make sure a Passkey is set up on {target_name}."
+        )
+    } else if lower.contains("refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connect")
+    {
+        format!("Could not reach {target_name}. Make sure Home Room is open on that Mac.")
+    } else {
+        format!("Could not connect to {target_name}: {raw}")
+    }
 }
 
 /// Subdirectory under the desktop application support directory for Home Room
@@ -113,555 +374,927 @@ fn settings_path() -> Result<PathBuf, FsError> {
     Ok(app_data_dir()?.join(SETTINGS_FILE))
 }
 
-fn load_settings(status: &Binding<Str>) -> ClientSettings {
-    match settings_path() {
+fn load_settings() -> AppSettings {
+    match settings_path().and_then(|path| WaterFs::load_json_store::<AppSettings>(&path)) {
+        Ok(settings) => settings.normalize(),
         Err(error) => {
-            tracing::error!(%error, "documents directory unavailable");
-            status.set(Str::from(
-                "Saved settings could not be read; enter the host name again.",
-            ));
-            ClientSettings::default()
+            tracing::warn!(%error, "using default app settings");
+            AppSettings::default()
         }
-        Ok(path) => match WaterFs::load_json_store::<ClientSettings>(&path) {
-            Ok(settings) => settings,
-            Err(error) => {
-                tracing::error!(%error, path = %path.display(), "settings store unreadable");
-                status.set(Str::from(
-                    "Saved settings could not be read; enter the host name again.",
-                ));
-                ClientSettings::default()
-            }
-        },
     }
 }
 
-fn persist_settings(settings: &ClientSettings) -> Result<(), FsError> {
+fn persist_settings(settings: &AppSettings) -> Result<(), FsError> {
     WaterFs::write_json_store(&settings_path()?, settings)
 }
 
-fn save_settings(host: &Binding<Str>, hdr_pq: bool, status: &Binding<Str>) -> Option<HostName> {
-    let input = host.snapshot();
-    match input.as_str().parse::<HostName>() {
-        Ok(host_name) => {
-            let settings = ClientSettings {
-                host_name: Some(host_name.clone()),
-                port: DEFAULT_WEBTRANSPORT_PORT,
-                hdr_pq,
-            };
-            match persist_settings(&settings) {
-                Ok(()) => {
-                    tracing::info!(%host_name, hdr_pq, "client settings saved");
-                    status.set(Str::from(format!("Saved — target host: {host_name}.")));
-                    Some(host_name)
-                }
-                Err(error) => {
-                    tracing::error!(%error, "failed to persist host name");
-                    status.set(Str::from(format!("Could not save settings: {error}")));
-                    Some(host_name)
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "host name rejected");
-            status.set(Str::from(error.to_string()));
-            None
-        }
+fn status_dot(color: Color) -> impl View {
+    Circle.fill(color).size(10.0, 10.0)
+}
+
+fn reachability_meta(reachability: MacReachability) -> (Color, &'static str) {
+    match reachability {
+        MacReachability::Ready => (color_ready(), "Ready to connect"),
+        MacReachability::Checking => (color_offline(), "Checking availability…"),
+        MacReachability::AppClosed => (color_warning(), "Online · Open Home Room on this Mac"),
+        MacReachability::Offline => (color_offline(), "Offline"),
     }
 }
 
-fn start_connection(
-    host_binding: &Binding<Str>,
-    hdr_binding: &Binding<bool>,
-    status: &Binding<Str>,
-    screen: &Binding<ClientScreenState>,
-) {
-    let hdr_pq = hdr_binding.snapshot();
-    let Some(host_name) = save_settings(host_binding, hdr_pq, status) else {
-        return;
-    };
-    let label = Str::from(host_name.as_str().to_owned());
-    status.set(Str::from(format!("Connecting to {host_name}…")));
-    screen.set(ClientScreenState::Connecting(label.clone()));
+fn device_card(entry: MacEntry, controller: ClientController) -> impl View {
+    let (dot_color, status_text) = reachability_meta(entry.reachability);
+    let is_ready = entry.reachability == MacReachability::Ready;
+    let is_saved = entry.source == MacSource::Saved;
 
-    let status = status.clone();
-    let screen = screen.clone();
-    let requested = DisplayMode {
-        pixel_width: DEFAULT_CLIENT_WIDTH_PX,
-        pixel_height: DEFAULT_CLIENT_HEIGHT_PX,
-        scale_factor: DEFAULT_CLIENT_SCALE,
-        refresh_hz: DEFAULT_CLIENT_REFRESH_HZ,
-        hdr_pq,
+    let connect_controller = controller.clone();
+    let connect_name = entry.display_name.clone();
+    let connect_dns = entry.dns_name.clone();
+    let connect_port = entry.port;
+    let connect_action = move || {
+        connect_controller.connect_to(connect_name.clone(), connect_dns.clone(), connect_port);
     };
 
-    spawn_local(async move {
-        match connect_and_start(&host_name, DEFAULT_WEBTRANSPORT_PORT, requested).await {
-            Ok(started) => {
-                status.set(Str::from(format!("Connected to {host_name}.")));
-                screen.set(ClientScreenState::Connected {
-                    host_label: label,
-                    hdr_pq: started.active_display.hdr_pq,
-                    handle: started.handle,
-                    source: Rc::new(std::cell::RefCell::new(Some(started.video_source))),
-                });
-            }
-            Err(error) => {
-                tracing::error!(%error, %host_name, "connection failed");
-                status.set(Str::from(format!("Connection failed: {error}")));
-                screen.set(ClientScreenState::Disconnected);
-            }
-        }
-    })
-    .detach();
+    let connect_btn = if is_ready {
+        AnyView::new(
+            button("Connect")
+                .bordered_prominent()
+                .action(connect_action),
+        )
+    } else {
+        AnyView::new(button("Connect").bordered().action(connect_action))
+    };
+
+    let trailing = if is_saved {
+        let remove_controller = controller;
+        let remove_dns = entry.dns_name.clone();
+        AnyView::new(hstack((
+            button("Remove")
+                .plain()
+                .size(ControlSize::Small)
+                .action(move || remove_controller.remove_saved(&remove_dns)),
+            connect_btn,
+        )))
+    } else {
+        connect_btn
+    };
+
+    card(
+        hstack((
+            status_dot(dot_color),
+            vstack((
+                text(entry.display_name).headline().bold(true),
+                text(format!("{} · {status_text}", entry.dns_name.as_str()))
+                    .caption()
+                    .foreground(color_offline()),
+            )),
+            spacer(),
+            trailing,
+        ))
+        .padding(),
+    )
 }
 
-fn client_view(
-    host: Binding<Str>,
-    hdr_pq: Binding<bool>,
-    status: Binding<Str>,
-    screen: Binding<ClientScreenState>,
-) -> impl View + use<> {
-    let screen_for_watch = screen.clone();
-    watch(screen, move |state| match state {
-        ClientScreenState::Disconnected => {
-            let save_action = {
-                let host = host.clone();
-                let hdr = hdr_pq.clone();
-                let status = status.clone();
-                move || {
-                    let _ = save_settings(&host, hdr.snapshot(), &status);
-                }
-            };
-            let connect_action = {
-                let host = host.clone();
-                let hdr = hdr_pq.clone();
-                let status = status.clone();
-                let screen = screen_for_watch.clone();
-                move || start_connection(&host, &hdr, &status, &screen)
-            };
+fn add_mac_sheet_view(controller: ClientController) -> impl View {
+    let close_controller = controller.clone();
+    let connect_controller = controller.clone();
+    let hdr_binding = controller.hdr_pq.clone();
+    let hdr_persist = controller.clone();
+    let manual_error = controller.manual_error.clone();
 
-            AnyView::new(
-                vstack((
-                    text("Connect to a Mac").font_size(20),
-                    text("Enter the MagicDNS name shown on the target Mac's Home Room window."),
-                    TextField::new("Host MagicDNS name", &host)
-                        .prompt("mac.tail-abc123.ts.net")
-                        .keyboard(KeyboardType::URL),
-                    toggle("10-bit PQ HDR", &hdr_pq),
-                    hstack((
-                        button("Save").action(save_action),
-                        button("Connect").action(connect_action),
-                    )),
-                    text(status.clone()),
-                    spacer(),
-                ))
-                .padding(),
-            )
-        }
-        ClientScreenState::Connecting(host_label) => AnyView::new(
+    vstack((
+        hstack((
+            text("Connect to a Mac").title().bold(true),
+            spacer(),
+            button("Cancel").plain().action(move || {
+                close_controller.manual_error.set(None);
+                close_controller.add_sheet_open.set(false);
+            }),
+        )),
+        text("Enter the Tailscale address shown in Home Room on your Mac.")
+            .subheadline()
+            .foreground(color_offline()),
+        TextField::new("Tailscale address", &controller.manual_host)
+            .prompt("mac.tail-abc123.ts.net")
+            .keyboard(KeyboardType::URL),
+        watch(manual_error, |err| match err {
+            Some(msg) => AnyView::new(text(msg).caption().foreground(color_warning())),
+            None => AnyView::new(()),
+        }),
+        Divider,
+        hstack((
             vstack((
-                text("Connect to a Mac").font_size(20),
-                text(format!("Connecting to {host_label} via WebTransport…")),
-                text(status.clone()),
-                spacer(),
+                text("10-bit PQ HDR").bold(true),
+                text("Stream full dynamic range when supported by both devices.")
+                    .caption()
+                    .foreground(color_offline()),
+            )),
+            spacer(),
+            toggle("", &hdr_binding),
+        )),
+        spacer(),
+        hstack((
+            spacer(),
+            button("Connect").bordered_prominent().action(move || {
+                hdr_persist.settings.borrow_mut().hdr_pq = hdr_persist.hdr_pq.snapshot();
+                hdr_persist.persist();
+                connect_controller.connect_manual();
+            }),
+        )),
+    ))
+    .padding()
+}
+
+fn device_list_body(controller: ClientController) -> impl View {
+    let devices = controller.devices.clone();
+    let notice = controller.notice.clone();
+    let empty_controller = controller.clone();
+    let list_controller = controller.clone();
+    let dismiss_controller = controller;
+
+    vstack((
+        watch(notice, move |maybe_msg| match maybe_msg {
+            Some(msg) => {
+                let dismiss = dismiss_controller.clone();
+                AnyView::new(card(
+                    hstack((
+                        status_dot(color_warning()),
+                        text(msg).subheadline(),
+                        spacer(),
+                        button("Dismiss")
+                            .plain()
+                            .size(ControlSize::Small)
+                            .action(move || dismiss.notice.set(None)),
+                    ))
+                    .padding(),
+                ))
+            }
+            None => AnyView::new(()),
+        }),
+        watch(devices, move |entries| {
+            if entries.is_empty() {
+                let c = empty_controller.clone();
+                let connect_c = empty_controller.clone();
+                let manual_error = empty_controller.manual_error.clone();
+                AnyView::new(card(
+                    vstack((
+                        text("Connect to a Mac").headline().bold(true),
+                        text("Open Home Room on your Mac, then enter its Tailscale address to connect.")
+                            .subheadline()
+                            .foreground(color_offline()),
+                        TextField::new("Tailscale address", &c.manual_host)
+                            .prompt("mac.tail-abc123.ts.net")
+                            .keyboard(KeyboardType::URL),
+                        watch(manual_error, |err| match err {
+                            Some(msg) => {
+                                AnyView::new(text(msg).caption().foreground(color_warning()))
+                            }
+                            None => AnyView::new(()),
+                        }),
+                        hstack((
+                            toggle("10-bit PQ HDR", &c.hdr_pq),
+                            spacer(),
+                            button("Connect")
+                                .bordered_prominent()
+                                .action(move || connect_c.connect_manual()),
+                        )),
+                    ))
+                    .padding(),
+                ))
+            } else {
+                let cards: Vec<AnyView> = entries
+                    .into_iter()
+                    .map(|entry| AnyView::new(device_card(entry, list_controller.clone())))
+                    .collect();
+                AnyView::new(scroll(vstack(cards)))
+            }
+        }),
+    ))
+}
+
+fn connecting_view(display_name: Str, dns_name: Str, controller: ClientController) -> impl View {
+    vstack((
+        spacer(),
+        card(
+            vstack((
+                loading(),
+                text(format!("Connecting to {display_name}"))
+                    .title()
+                    .bold(true),
+                text(dns_name).caption().foreground(color_offline()),
+                text("Confirm with Touch ID or Passkey if prompted.")
+                    .subheadline()
+                    .foreground(color_offline()),
+                button("Cancel")
+                    .bordered()
+                    .action(move || controller.cancel_connecting()),
             ))
             .padding(),
         ),
-        ClientScreenState::Connected {
-            host_label,
-            hdr_pq,
-            handle,
-            source,
-        } => {
-            let disconnect = {
-                let handle = handle.clone();
-                let screen = screen_for_watch.clone();
-                let status = status.clone();
-                move || {
-                    handle.disconnect();
-                    status.set(Str::from("Disconnected."));
-                    screen.set(ClientScreenState::Disconnected);
-                }
-            };
-            let input_handle = handle.clone();
-            let desktop = source.borrow_mut().take().map_or_else(
-                || AnyView::new(text("Remote display active.")),
-                |video_source| {
-                    AnyView::new(remote_desktop_view(video_source, hdr_pq, move |ev| {
-                        input_handle.handle_surface_input(ev);
-                    }))
-                },
-            );
-            AnyView::new(vstack((
-                hstack((
-                    text(host_label).bold(true),
-                    spacer(),
-                    button("Disconnect").action(disconnect),
-                ))
-                .padding(),
-                desktop,
-            )))
-        }
-    })
+        spacer(),
+    ))
+    .padding()
+}
+
+fn connected_view(
+    display_name: Str,
+    hdr_pq: bool,
+    handle: ActiveClientHandle,
+    source: Rc<RefCell<Option<RemoteDesktopSource>>>,
+    controller: ClientController,
+) -> impl View {
+    let disconnect_handle = handle.clone();
+    let disconnect_controller = controller;
+    let disconnect = move || {
+        disconnect_handle.disconnect();
+        disconnect_controller.screen.set(ClientScreenState::Devices);
+        disconnect_controller.refresh_device_reachability();
+    };
+
+    let input_handle = handle;
+    let desktop = source.borrow_mut().take().map_or_else(
+        || AnyView::new(text("Remote display active.")),
+        |video_source| {
+            AnyView::new(remote_desktop_view(video_source, hdr_pq, move |ev| {
+                input_handle.handle_surface_input(ev);
+            }))
+        },
+    );
+
+    let mode_badge = if hdr_pq { "HDR" } else { "SDR" };
+
+    vstack((
+        hstack((
+            status_dot(color_ready()),
+            text(display_name).bold(true),
+            text(mode_badge).caption().foreground(color_offline()),
+            spacer(),
+            button("Disconnect")
+                .bordered()
+                .size(ControlSize::Small)
+                .action(disconnect),
+        ))
+        .padding(),
+        Divider,
+        desktop,
+    ))
 }
 
 #[cfg(target_os = "macos")]
-mod macos_ui {
+mod macos_host_ui {
     use std::cell::RefCell;
     use std::net::{IpAddr, SocketAddr};
     use std::rc::Rc;
+    use std::time::Duration;
 
-    use homeroom::protocol::{DEFAULT_WEBTRANSPORT_PORT, WEBTRANSPORT_PATH};
+    use homeroom::protocol::DEFAULT_WEBTRANSPORT_PORT;
     use waterui::prelude::*;
     use waterui::task::{spawn, spawn_local};
 
+    use crate::client::discovery::DiscoveredPeer;
     use crate::host::credentials::HostCredentialStore;
     use crate::host::permissions::HostPermissions;
     use crate::host::tailscale::{self, TailnetSelf};
     use crate::host::{passkey, session_runner, transport};
+    use crate::{ClientController, color_offline, color_ready, color_warning, status_dot};
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MacMode {
-        Host,
-        Client,
-    }
+    /// Background cadence for refreshing macOS permissions and Tailscale peers.
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 
-    #[derive(Debug, Clone)]
-    pub enum HostStatus {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TailscaleState {
         Checking,
-        Ready { dns_name: Str, tailnet_ipv4: Str },
+        Connected(TailnetSelf),
         Unavailable(Str),
     }
 
-    fn start_host_server(
-        tailnet: TailnetSelf,
-        server_status: Binding<Str>,
-        stop_rx: async_channel::Receiver<()>,
-    ) {
-        server_status.set(Str::from(
-            "Provisioning Tailscale HTTPS certificate and starting WebTransport…",
-        ));
-        spawn_local(async move {
-            let cert_result = spawn(async move {
-                let dir = crate::app_data_dir().map_err(|err| err.to_string())?;
-                let cert_path = dir.join("tailscale-cert.pem");
-                let key_path = dir.join("tailscale-key.pem");
-                let cert = tailscale::provision_tls_cert(&tailnet.dns_name, &cert_path, &key_path)
-                    .map_err(|err| err.to_string())?;
-                Ok::<_, String>((tailnet, cert))
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ServerState {
+        Stopped,
+        Starting,
+        Listening,
+        Failed(Str),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct HostReadiness {
+        pub sharing_enabled: bool,
+        pub tailscale: TailscaleState,
+        pub server: ServerState,
+        pub permissions: HostPermissions,
+        pub passkey_count: usize,
+        pub passkey_message: Option<Str>,
+    }
+
+    impl HostReadiness {
+        pub fn missing_steps(&self) -> usize {
+            let mut missing = 0;
+            if !matches!(self.tailscale, TailscaleState::Connected(_)) {
+                missing += 1;
+            }
+            if !self.permissions.screen_recording {
+                missing += 1;
+            }
+            if !self.permissions.post_events {
+                missing += 1;
+            }
+            if self.passkey_count == 0 {
+                missing += 1;
+            }
+            missing
+        }
+
+        pub fn is_ready(&self) -> bool {
+            self.sharing_enabled
+                && self.missing_steps() == 0
+                && matches!(self.server, ServerState::Listening)
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct HostController {
+        pub state: Binding<HostReadiness>,
+        pub sheet_open: Binding<bool>,
+        pub sharing_toggle: Binding<bool>,
+        client: ClientController,
+        server_stop: Rc<RefCell<Option<async_channel::Sender<()>>>>,
+        active_tailnet: Rc<RefCell<Option<TailnetSelf>>>,
+    }
+
+    impl HostController {
+        pub fn new(client: ClientController) -> Self {
+            let sharing_enabled = client.settings.borrow().sharing_enabled;
+            let initial_passkeys = count_authorized_passkeys();
+            let initial = HostReadiness {
+                sharing_enabled,
+                tailscale: TailscaleState::Checking,
+                server: ServerState::Stopped,
+                permissions: HostPermissions::check(),
+                passkey_count: initial_passkeys,
+                passkey_message: None,
+            };
+            Self {
+                state: binding(initial),
+                sheet_open: binding(false),
+                sharing_toggle: binding(sharing_enabled),
+                client,
+                server_stop: Rc::new(RefCell::new(None)),
+                active_tailnet: Rc::new(RefCell::new(None)),
+            }
+        }
+
+        /// Starts the background monitor that discovers Tailnet Macs, checks
+        /// macOS permissions, and keeps the Host server running when sharing
+        /// is enabled.
+        pub fn start_monitoring(&self) {
+            let host = self.clone();
+            spawn_local(async move {
+                loop {
+                    host.poll_once().await;
+                    async_io::Timer::after(REFRESH_INTERVAL).await;
+                }
             })
-            .await;
-
-            let (tailnet, cert) = match cert_result {
-                Ok(pair) => pair,
-                Err(error) => {
-                    tracing::error!(%error, "failed to provision Tailscale TLS certificate");
-                    server_status.set(Str::from(format!("WebTransport unavailable: {error}")));
-                    return;
-                }
-            };
-
-            let bind_addr =
-                SocketAddr::new(IpAddr::V4(tailnet.tailnet_ipv4), DEFAULT_WEBTRANSPORT_PORT);
-            let cfg = transport::HostServerConfig::from_tailscale_cert(bind_addr, &cert);
-            let server = match transport::HostWebTransportServer::start(cfg).await {
-                Ok(server) => server,
-                Err(error) => {
-                    tracing::error!(%error, %bind_addr, "failed to start Skyzen WebTransport server");
-                    server_status.set(Str::from(format!("WebTransport failed to start: {error}")));
-                    return;
-                }
-            };
-
-            let port = server.http3_port();
-            server_status.set(Str::from(format!(
-                "Listening on https://{}:{port}{WEBTRANSPORT_PATH}",
-                tailnet.dns_name
-            )));
-
-            let (display_tx, display_rx) = async_channel::bounded(16);
-            spawn_local(session_runner::run_main_thread_display_actor(display_rx)).detach();
-            spawn(session_runner::run_accept_loop(server, display_tx, stop_rx)).detach();
-        })
-        .detach();
-    }
-
-    pub fn probe(
-        status: Binding<HostStatus>,
-        server_status: Binding<Str>,
-        server_stop: Rc<RefCell<Option<async_channel::Sender<()>>>>,
-    ) {
-        status.set(HostStatus::Checking);
-        if let Some(prev) = server_stop.borrow_mut().take() {
-            let _ = prev.try_send(());
+            .detach();
         }
-        server_status.set(Str::from("Waiting for Tailscale…"));
 
-        spawn_local(async move {
-            let outcome = spawn(async move { tailscale::self_status() }).await;
-            match outcome {
-                Ok(tailnet) => {
-                    tracing::info!(
-                        dns_name = %tailnet.dns_name,
-                        tailnet_ipv4 = %tailnet.tailnet_ipv4,
-                        "tailscale coordinates ready"
-                    );
-                    status.set(HostStatus::Ready {
-                        dns_name: Str::from(tailnet.dns_name.to_string()),
-                        tailnet_ipv4: Str::from(tailnet.tailnet_ipv4.to_string()),
-                    });
-                    let (stop_tx, stop_rx) = async_channel::bounded(1);
-                    *server_stop.borrow_mut() = Some(stop_tx);
-                    start_host_server(tailnet, server_status, stop_rx);
+        async fn poll_once(&self) {
+            let desired_sharing = self.sharing_toggle.snapshot();
+            let prev_sharing = self.client.settings.borrow().sharing_enabled;
+            if desired_sharing != prev_sharing {
+                self.client.settings.borrow_mut().sharing_enabled = desired_sharing;
+                self.client.persist();
+            }
+
+            let permissions = HostPermissions::check();
+            let passkey_count = count_authorized_passkeys();
+            let snapshot_result = spawn(async move { tailscale::tailnet_snapshot() }).await;
+
+            let mut next = self.state.snapshot();
+            next.sharing_enabled = desired_sharing;
+            next.permissions = permissions;
+            next.passkey_count = passkey_count;
+
+            match snapshot_result {
+                Ok(snapshot) => {
+                    let peers: Vec<DiscoveredPeer> = snapshot
+                        .mac_peers
+                        .into_iter()
+                        .map(|p| DiscoveredPeer {
+                            host_name: p.host_name,
+                            dns_name: p.dns_name,
+                            online: p.online,
+                        })
+                        .collect();
+                    // Only refresh device list when idle on the Devices screen.
+                    if matches!(
+                        self.client.screen.snapshot(),
+                        crate::ClientScreenState::Devices
+                    ) {
+                        self.client.update_tailnet_peers(peers);
+                    }
+
+                    next.tailscale = TailscaleState::Connected(snapshot.this_mac.clone());
+                    if desired_sharing {
+                        let need_start = self.active_tailnet.borrow().as_ref()
+                            != Some(&snapshot.this_mac)
+                            || matches!(next.server, ServerState::Stopped);
+                        if need_start {
+                            self.state.set(next);
+                            self.start_server(snapshot.this_mac);
+                            return;
+                        }
+                    } else {
+                        self.stop_server();
+                        next.server = ServerState::Stopped;
+                    }
                 }
                 Err(error) => {
-                    tracing::error!(%error, "tailscale probe failed");
-                    status.set(HostStatus::Unavailable(Str::from(error.to_string())));
-                    server_status.set(Str::from("WebTransport stopped."));
+                    self.stop_server();
+                    next.tailscale = TailscaleState::Unavailable(Str::from(error.to_string()));
+                    next.server = ServerState::Stopped;
                 }
             }
-        })
-        .detach();
-    }
 
-    fn status_view(
-        status: &Binding<HostStatus>,
-        server_status: &Binding<Str>,
-        server_stop: &Rc<RefCell<Option<async_channel::Sender<()>>>>,
-    ) -> impl View + use<> {
-        let retry = status.clone();
-        let retry_server = server_status.clone();
-        let retry_stop = Rc::clone(server_stop);
-        watch(status.clone(), move |state| match state {
-            HostStatus::Checking => AnyView::new(text("Checking Tailscale…")),
-            HostStatus::Ready {
-                dns_name,
-                tailnet_ipv4,
-            } => AnyView::new(vstack((
-                text("This Mac is reachable over Tailscale"),
-                Divider,
-                hstack((text("MagicDNS name").bold(true), spacer(), text(dns_name))),
-                hstack((
-                    text("Tailnet IPv4").bold(true),
-                    spacer(),
-                    text(tailnet_ipv4),
-                )),
-                text("Enter the MagicDNS name on your iPad or another Mac to connect."),
-            ))),
-            HostStatus::Unavailable(reason) => {
-                let retry = retry.clone();
-                let retry_server = retry_server.clone();
-                let retry_stop = Rc::clone(&retry_stop);
-                AnyView::new(vstack((
-                    text("Tailscale is not ready").bold(true),
-                    text(reason),
-                    button("Check again").action(move || {
-                        probe(retry.clone(), retry_server.clone(), Rc::clone(&retry_stop));
-                    }),
-                )))
-            }
-        })
-    }
-
-    fn permissions_summary(perms: HostPermissions) -> Str {
-        let screen = if perms.screen_recording {
-            "Granted"
-        } else {
-            "Not granted"
-        };
-        let input = if perms.post_events {
-            "Granted"
-        } else {
-            "Not granted"
-        };
-        Str::from(format!(
-            "Screen Recording: {screen} · Input Control: {input}"
-        ))
-    }
-
-    pub fn passkey_summary() -> Str {
-        match HostCredentialStore::default_path().and_then(|p| HostCredentialStore::load(&p)) {
-            Ok(store) if store.credentials.is_empty() => Str::from("No Passkey registered yet."),
-            Ok(store) => Str::from(format!(
-                "{} Passkey(s) authorized for {}.",
-                store.credentials.len(),
-                passkey::DEFAULT_RP_ID
-            )),
-            Err(error) => {
-                tracing::error!(%error, "failed to load passkey credential store");
-                Str::from(format!("Could not read Passkey store: {error}"))
-            }
+            self.state.set(next);
         }
-    }
 
-    fn register_passkey(passkey_status: Binding<Str>, account_name: String) {
-        passkey_status.set(Str::from("Waiting for Touch ID / Passkey confirmation…"));
-        spawn_local(async move {
-            match passkey::register_default_passkey(passkey::DEFAULT_RP_ID, &account_name).await {
-                Ok((_cred, total)) => {
-                    passkey_status.set(Str::from(format!(
-                        "Passkey registered ({total} authorized for {}).",
-                        passkey::DEFAULT_RP_ID
-                    )));
-                }
-                Err(error) => {
-                    tracing::error!(%error, "passkey registration failed");
-                    passkey_status.set(Str::from(format!("Passkey registration failed: {error}")));
-                }
+        fn stop_server(&self) {
+            if let Some(stop_tx) = self.server_stop.borrow_mut().take() {
+                let _ = stop_tx.try_send(());
             }
-        })
-        .detach();
-    }
+            *self.active_tailnet.borrow_mut() = None;
+        }
 
-    pub fn host_view(
-        status: Binding<HostStatus>,
-        server_status: Binding<Str>,
-        server_stop: Rc<RefCell<Option<async_channel::Sender<()>>>>,
-        passkey_status: Binding<Str>,
-        perm_status: Binding<Str>,
-    ) -> impl View + use<> {
-        let register_action = {
-            let passkey_status = passkey_status.clone();
-            let status = status.clone();
-            move || {
-                let account = match status.snapshot() {
-                    HostStatus::Ready { dns_name, .. } => dns_name.as_str().to_owned(),
-                    _ => "homeroom-host".to_owned(),
+        fn start_server(&self, tailnet: TailnetSelf) {
+            self.stop_server();
+            *self.active_tailnet.borrow_mut() = Some(tailnet.clone());
+
+            let (stop_tx, stop_rx) = async_channel::bounded(1);
+            *self.server_stop.borrow_mut() = Some(stop_tx);
+
+            let mut starting = self.state.snapshot();
+            starting.server = ServerState::Starting;
+            self.state.set(starting);
+
+            let state = self.state.clone();
+            let active_tailnet = Rc::clone(&self.active_tailnet);
+            spawn_local(async move {
+                let cert_result = spawn(async move {
+                    let dir = crate::app_data_dir().map_err(|err| err.to_string())?;
+                    let cert_path = dir.join("tailscale-cert.pem");
+                    let key_path = dir.join("tailscale-key.pem");
+                    let cert =
+                        tailscale::provision_tls_cert(&tailnet.dns_name, &cert_path, &key_path)
+                            .map_err(|err| err.to_string())?;
+                    Ok::<_, String>((tailnet, cert))
+                })
+                .await;
+
+                let (tailnet, cert) = match cert_result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::error!(%error, "failed to provision Tailscale TLS certificate");
+                        *active_tailnet.borrow_mut() = None;
+                        let mut s = state.snapshot();
+                        s.server = ServerState::Failed(Str::from(
+                            "Enable HTTPS certificates in your Tailscale admin console to share this Mac.",
+                        ));
+                        state.set(s);
+                        return;
+                    }
                 };
-                register_passkey(passkey_status.clone(), account);
+
+                let bind_addr =
+                    SocketAddr::new(IpAddr::V4(tailnet.tailnet_ipv4), DEFAULT_WEBTRANSPORT_PORT);
+                let cfg = transport::HostServerConfig::from_tailscale_cert(bind_addr, &cert);
+                let server = match transport::HostWebTransportServer::start(cfg).await {
+                    Ok(server) => server,
+                    Err(error) => {
+                        tracing::error!(%error, %bind_addr, "failed to start host server");
+                        *active_tailnet.borrow_mut() = None;
+                        let mut s = state.snapshot();
+                        s.server = ServerState::Failed(Str::from(format!(
+                            "Could not start sharing service: {error}"
+                        )));
+                        state.set(s);
+                        return;
+                    }
+                };
+
+                let mut listening = state.snapshot();
+                listening.server = ServerState::Listening;
+                state.set(listening);
+
+                let (display_tx, display_rx) = async_channel::bounded(16);
+                spawn_local(session_runner::run_main_thread_display_actor(display_rx)).detach();
+                spawn(session_runner::run_accept_loop(server, display_tx, stop_rx)).detach();
+            })
+            .detach();
+        }
+
+        pub fn register_passkey(&self) {
+            let account = match self.state.snapshot().tailscale {
+                TailscaleState::Connected(info) => info.dns_name.as_str().to_owned(),
+                _ => "homeroom-mac".to_owned(),
+            };
+            let mut s = self.state.snapshot();
+            s.passkey_message = Some(Str::from("Confirm with Touch ID or Passkey…"));
+            self.state.set(s);
+
+            let state = self.state.clone();
+            spawn_local(async move {
+                match passkey::register_default_passkey(passkey::DEFAULT_RP_ID, &account).await {
+                    Ok((_cred, total)) => {
+                        let mut next = state.snapshot();
+                        next.passkey_count = total;
+                        next.passkey_message = None;
+                        state.set(next);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "passkey registration failed");
+                        let raw = error.to_string();
+                        let lower = raw.to_lowercase();
+                        let friendly = if lower.contains("cancel") {
+                            "Passkey setup was cancelled.".to_owned()
+                        } else if lower.contains("associated") || lower.contains("entitlement") {
+                            "This build needs Associated Domains signing for homeroom.lightzen.dev."
+                                .to_owned()
+                        } else {
+                            format!("Passkey setup failed: {raw}")
+                        };
+                        let mut next = state.snapshot();
+                        next.passkey_message = Some(Str::from(friendly));
+                        state.set(next);
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn count_authorized_passkeys() -> usize {
+        HostCredentialStore::default_path()
+            .and_then(|path| HostCredentialStore::load(&path))
+            .map_or(0, |store| store.credentials.len())
+    }
+
+    /// Compact header pill showing this Mac's sharing status.
+    pub fn this_mac_pill(host: HostController) -> impl View {
+        let state = host.state.clone();
+        watch(state, move |readiness| {
+            let (dot_color, label) = if !readiness.sharing_enabled {
+                (color_offline(), "This Mac · Off")
+            } else if readiness.is_ready() {
+                (color_ready(), "This Mac · Ready")
+            } else {
+                (color_warning(), "This Mac · Setup")
+            };
+            let open_host = host.clone();
+            AnyView::new(hstack((
+                status_dot(dot_color),
+                button(label)
+                    .bordered()
+                    .size(ControlSize::Small)
+                    .action(move || open_host.sheet_open.set(true)),
+            )))
+        })
+    }
+
+    /// Bottom setup callout shown only while sharing is enabled and incomplete.
+    pub fn setup_callout(host: HostController) -> impl View {
+        let state = host.state.clone();
+        watch(state, move |readiness| {
+            if !readiness.sharing_enabled {
+                return AnyView::new(());
             }
-        };
-        let req_screen = {
-            let perm_status = perm_status.clone();
-            move || {
-                let _ = HostPermissions::request_screen_recording();
-                perm_status.set(permissions_summary(HostPermissions::check()));
+            let missing = readiness.missing_steps();
+            if missing == 0 && !matches!(readiness.server, ServerState::Failed(_)) {
+                return AnyView::new(());
             }
-        };
-        let req_input = {
-            let perm_status = perm_status.clone();
-            move || {
-                let _ = HostPermissions::request_post_events();
-                perm_status.set(permissions_summary(HostPermissions::check()));
-            }
-        };
-        let refresh_perms = {
-            let perm_status = perm_status.clone();
-            move || {
-                perm_status.set(permissions_summary(HostPermissions::check()));
-            }
-        };
+            let subtitle = match &readiness.server {
+                ServerState::Failed(msg) => msg.as_str().to_owned(),
+                _ if missing == 1 => {
+                    "1 step left before your other devices can connect to this Mac.".to_owned()
+                }
+                _ => {
+                    format!(
+                        "{missing} steps left before your other devices can connect to this Mac."
+                    )
+                }
+            };
+            let open_host = host.clone();
+            AnyView::new(card(
+                hstack((
+                    status_dot(color_warning()),
+                    vstack((
+                        text("Finish setting up this Mac").bold(true),
+                        text(subtitle).caption().foreground(color_offline()),
+                    )),
+                    spacer(),
+                    button("Set Up…")
+                        .bordered_prominent()
+                        .size(ControlSize::Small)
+                        .action(move || open_host.sheet_open.set(true)),
+                ))
+                .padding(),
+            ))
+        })
+    }
+
+    /// Guided sheet for enabling sharing, granting permissions, and setting up Passkey.
+    pub fn share_sheet_view(host: HostController) -> impl View {
+        let state = host.state.clone();
+        let done_host = host.clone();
+        let sharing_toggle = host.sharing_toggle.clone();
 
         vstack((
-            status_view(&status, &server_status, &server_stop),
-            Divider,
-            hstack((text("WebTransport").bold(true), spacer())),
-            text(server_status),
-            Divider,
             hstack((
-                text("macOS Permissions").bold(true),
+                text("Share This Mac").title().bold(true),
                 spacer(),
-                button("Request Screen Recording").action(req_screen),
-                button("Request Input Control").action(req_input),
-                button("Refresh").action(refresh_perms),
+                button("Done")
+                    .bordered_prominent()
+                    .action(move || done_host.sheet_open.set(false)),
             )),
-            text(perm_status),
-            Divider,
             hstack((
-                text("Passkey").bold(true),
+                vstack((
+                    text("Allow remote connections").bold(true),
+                    text("Keep this Mac reachable to your devices over Tailscale.")
+                        .caption()
+                        .foreground(color_offline()),
+                )),
                 spacer(),
-                button("Register Passkey").action(register_action),
+                toggle("", &sharing_toggle),
             )),
-            text(passkey_status),
+            Divider,
+            watch(state, move |readiness| {
+                let tailscale_row = match &readiness.tailscale {
+                    TailscaleState::Connected(info) => checklist_row(
+                        color_ready(),
+                        "Tailscale",
+                        format!("Connected · {}", info.dns_name),
+                        AnyView::new(()),
+                    ),
+                    TailscaleState::Checking => checklist_row(
+                        color_offline(),
+                        "Tailscale",
+                        "Checking Tailscale…".to_owned(),
+                        AnyView::new(()),
+                    ),
+                    TailscaleState::Unavailable(reason) => checklist_row(
+                        color_warning(),
+                        "Tailscale",
+                        reason.as_str().to_owned(),
+                        AnyView::new(
+                            button("Open Tailscale")
+                                .bordered()
+                                .size(ControlSize::Small)
+                                .action(tailscale::open_tailscale_app),
+                        ),
+                    ),
+                };
+
+                let screen_row = if readiness.permissions.screen_recording {
+                    checklist_row(
+                        color_ready(),
+                        "Screen Recording",
+                        "Allowed".to_owned(),
+                        AnyView::new(()),
+                    )
+                } else {
+                    let h = host.clone();
+                    checklist_row(
+                        color_warning(),
+                        "Screen Recording",
+                        "Required to stream this Mac's display.".to_owned(),
+                        AnyView::new(button("Allow…").bordered().size(ControlSize::Small).action(
+                            move || {
+                                let _ = HostPermissions::request_screen_recording();
+                                let mut s = h.state.snapshot();
+                                s.permissions = HostPermissions::check();
+                                h.state.set(s);
+                            },
+                        )),
+                    )
+                };
+
+                let input_row = if readiness.permissions.post_events {
+                    checklist_row(
+                        color_ready(),
+                        "Input Control",
+                        "Allowed".to_owned(),
+                        AnyView::new(()),
+                    )
+                } else {
+                    let h = host.clone();
+                    checklist_row(
+                        color_warning(),
+                        "Input Control",
+                        "Required for remote mouse and keyboard control.".to_owned(),
+                        AnyView::new(button("Allow…").bordered().size(ControlSize::Small).action(
+                            move || {
+                                let _ = HostPermissions::request_post_events();
+                                let mut s = h.state.snapshot();
+                                s.permissions = HostPermissions::check();
+                                h.state.set(s);
+                            },
+                        )),
+                    )
+                };
+
+                let passkey_host = host.clone();
+                let passkey_row = if readiness.passkey_count > 0 {
+                    let subtitle = match &readiness.passkey_message {
+                        Some(msg) => msg.as_str().to_owned(),
+                        None => format!(
+                            "Active ({} authorized {})",
+                            readiness.passkey_count,
+                            if readiness.passkey_count == 1 {
+                                "Passkey"
+                            } else {
+                                "Passkeys"
+                            }
+                        ),
+                    };
+                    checklist_row(
+                        color_ready(),
+                        "Passkey Sign-In",
+                        subtitle,
+                        AnyView::new(
+                            button("Add Another")
+                                .plain()
+                                .size(ControlSize::Small)
+                                .action(move || passkey_host.register_passkey()),
+                        ),
+                    )
+                } else {
+                    let subtitle = readiness.passkey_message.as_ref().map_or_else(
+                        || {
+                            "Verify incoming connections with Touch ID or iCloud Keychain."
+                                .to_owned()
+                        },
+                        |msg| msg.as_str().to_owned(),
+                    );
+                    checklist_row(
+                        color_warning(),
+                        "Passkey Sign-In",
+                        subtitle,
+                        AnyView::new(
+                            button("Set Up Passkey")
+                                .bordered_prominent()
+                                .size(ControlSize::Small)
+                                .action(move || passkey_host.register_passkey()),
+                        ),
+                    )
+                };
+
+                let server_footer = match (&readiness.tailscale, &readiness.server) {
+                    (_, ServerState::Failed(msg)) => {
+                        AnyView::new(text(msg.clone()).caption().foreground(color_warning()))
+                    }
+                    (TailscaleState::Connected(info), ServerState::Listening) => AnyView::new(
+                        text(format!(
+                            "Address for iPad or another Mac: {}",
+                            info.dns_name
+                        ))
+                        .caption()
+                        .foreground(color_offline()),
+                    ),
+                    _ => AnyView::new(()),
+                };
+
+                AnyView::new(vstack((
+                    card(
+                        vstack((
+                            tailscale_row,
+                            Divider,
+                            screen_row,
+                            Divider,
+                            input_row,
+                            Divider,
+                            passkey_row,
+                        ))
+                        .padding(),
+                    ),
+                    server_footer,
+                )))
+            }),
             spacer(),
         ))
         .padding()
     }
 
-    pub fn initial_perm_summary() -> Str {
-        permissions_summary(HostPermissions::check())
+    fn checklist_row(
+        dot_color: Color,
+        title: &'static str,
+        subtitle: String,
+        action: AnyView,
+    ) -> impl View {
+        hstack((
+            status_dot(dot_color),
+            vstack((
+                text(title).bold(true),
+                text(subtitle).caption().foreground(color_offline()),
+            )),
+            spacer(),
+            action,
+        ))
     }
 }
 
 #[preview]
 fn main() -> impl View {
-    let client_status = binding(Str::default());
-    let settings = load_settings(&client_status);
-    let client_host = binding(
-        settings
-            .host_name
-            .as_ref()
-            .map_or_else(Str::default, |name| Str::from(name.as_str().to_owned())),
-    );
-    let client_hdr_pq = binding(settings.hdr_pq);
-    let client_screen = binding(ClientScreenState::Disconnected);
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        vstack((
-            text("Home Room").font_size(24).padding(),
-            client_view(client_host, client_hdr_pq, client_status, client_screen),
-        ))
-    }
+    let settings = load_settings();
+    let controller = ClientController::new(settings);
+    controller.refresh_device_reachability();
 
     #[cfg(target_os = "macos")]
-    {
-        use std::cell::RefCell;
+    let host_controller = {
+        let host = macos_host_ui::HostController::new(controller.clone());
+        host.start_monitoring();
+        host
+    };
 
-        use macos_ui::{
-            HostStatus, MacMode, host_view, initial_perm_summary, passkey_summary, probe,
-        };
+    let screen = controller.screen.clone();
+    let add_sheet_binding = controller.add_sheet_open.clone();
+    let add_sheet_controller = controller.clone();
 
-        let mode = binding(MacMode::Host);
-        let host_status = binding(HostStatus::Checking);
-        let server_status = binding(Str::from("WebTransport idle."));
-        let server_stop = Rc::new(RefCell::new(None));
-        let passkey_status = binding(passkey_summary());
-        let perm_status = binding(initial_perm_summary());
+    #[cfg(target_os = "macos")]
+    let share_sheet_binding = host_controller.sheet_open.clone();
+    #[cfg(target_os = "macos")]
+    let share_sheet_host = host_controller.clone();
 
-        // Start Tailscale probe + WebTransport host server immediately on launch.
-        probe(
-            host_status.clone(),
-            server_status.clone(),
-            Rc::clone(&server_stop),
-        );
-
-        let show_host = {
-            let mode = mode.clone();
-            move || mode.set(MacMode::Host)
-        };
-        let show_client = {
-            let mode = mode.clone();
-            move || mode.set(MacMode::Client)
-        };
-
-        let body = watch(mode, move |active| match active {
-            MacMode::Host => AnyView::new(host_view(
-                host_status.clone(),
-                server_status.clone(),
-                Rc::clone(&server_stop),
-                passkey_status.clone(),
-                perm_status.clone(),
-            )),
-            MacMode::Client => AnyView::new(client_view(
-                client_host.clone(),
-                client_hdr_pq.clone(),
-                client_status.clone(),
-                client_screen.clone(),
-            )),
-        });
-
-        vstack((
-            hstack((
-                text("Home Room").font_size(24),
+    let content = watch(screen, move |state| match state {
+        ClientScreenState::Devices => {
+            let add_c = controller.clone();
+            #[cfg(target_os = "macos")]
+            let header = hstack((
+                text("Home Room").title().bold(true),
                 spacer(),
-                button("This Mac (Host)").action(show_host),
-                button("Connect (Client)").action(show_client),
-            ))
-            .padding(),
-            Divider,
-            body,
-        ))
-    }
+                macos_host_ui::this_mac_pill(host_controller.clone()),
+                button("Add Mac")
+                    .bordered()
+                    .size(ControlSize::Small)
+                    .action(move || {
+                        add_c.manual_error.set(None);
+                        add_c.add_sheet_open.set(true);
+                    }),
+            ));
+            #[cfg(not(target_os = "macos"))]
+            let header = hstack((
+                text("Home Room").title().bold(true),
+                spacer(),
+                button("Add Mac")
+                    .bordered()
+                    .size(ControlSize::Small)
+                    .action(move || {
+                        add_c.manual_error.set(None);
+                        add_c.add_sheet_open.set(true);
+                    }),
+            ));
+
+            #[cfg(target_os = "macos")]
+            let footer = AnyView::new(macos_host_ui::setup_callout(host_controller.clone()));
+            #[cfg(not(target_os = "macos"))]
+            let footer = AnyView::new(());
+
+            AnyView::new(
+                vstack((
+                    header,
+                    Divider,
+                    device_list_body(controller.clone()),
+                    spacer(),
+                    footer,
+                ))
+                .padding(),
+            )
+        }
+        ClientScreenState::Connecting {
+            display_name,
+            dns_name,
+            ..
+        } => AnyView::new(connecting_view(display_name, dns_name, controller.clone())),
+        ClientScreenState::Connected {
+            display_name,
+            hdr_pq,
+            handle,
+            source,
+        } => AnyView::new(connected_view(
+            display_name,
+            hdr_pq,
+            handle,
+            source,
+            controller.clone(),
+        )),
+    })
+    .sheet(Sheet::new(&add_sheet_binding, move || {
+        add_mac_sheet_view(add_sheet_controller.clone())
+    }));
+
+    #[cfg(target_os = "macos")]
+    let content = content.sheet(Sheet::new(&share_sheet_binding, move || {
+        macos_host_ui::share_sheet_view(share_sheet_host.clone())
+    }));
+
+    content
 }
 
 /// WaterUI entry point: unified Home Room window.
