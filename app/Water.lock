@@ -1695,9 +1695,12 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-channel",
+ "async-io",
+ "blocking",
  "cherenkov-oracle",
  "cherenkov-record",
  "crossbeam-channel",
+ "executor-core",
  "filtrate-core",
  "futures-lite",
  "gloo-timers 0.4.0",
@@ -1795,6 +1798,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "block2 0.6.2",
+ "blocking",
  "bytemuck",
  "cherenkov",
  "cherenkov-oracle",
@@ -1803,6 +1807,7 @@ dependencies = [
  "cherenkov-shader",
  "cherenkov-stroke",
  "dispatch2",
+ "executor-core",
  "filtrate",
  "filtrate-core",
  "futures-channel",
