@@ -20,14 +20,17 @@ use homeroom::protocol::{
 };
 use homeroom::session::{SessionError, SessionTransport};
 use homeroom::wire_stream::{read_framed, read_stream_kind, write_framed, write_stream_kind};
-use skyzen::Method;
 use skyzen::routing::{CreateRouteNode as _, Route};
 use skyzen::runtime::native::{
     NativeServerConfig, NativeServerError, ServerHandle, Shutdown, serve,
 };
 use skyzen::webtransport::{RecvStream, SendStream, WebTransportSession, WebTransportUpgrade};
+use skyzen::{Method, Response, StatusCode};
 use thiserror::Error;
 
+use super::pairing::{
+    PAIRING_PATH, PairDeviceRequest, PairDeviceResponse, PairingError, PairingManager,
+};
 use super::tailscale::TailscaleCert;
 
 /// Bounded queue of newly established WebTransport sessions waiting to be
@@ -98,8 +101,10 @@ pub struct HostServerConfig {
     pub bind_addr: SocketAddr,
     /// TLS certificate chain and private key presented by the HTTP/3 server.
     pub tls: HostTlsMaterial,
-    /// SHA-256 digest of the leaf DER certificate (bound into Passkey auth).
+    /// SHA-256 digest of the leaf DER certificate (bound into auth challenge).
     pub leaf_cert_sha256: [u8; 32],
+    /// Optional one-time 6-digit pairing manager exposed on `POST /homeroom/pair`.
+    pub pairing: Option<PairingManager>,
 }
 
 impl HostServerConfig {
@@ -113,6 +118,7 @@ impl HostServerConfig {
                 key_path: cert.key_path.clone(),
             },
             leaf_cert_sha256: cert.leaf_cert_sha256,
+            pairing: None,
         }
     }
 
@@ -128,7 +134,15 @@ impl HostServerConfig {
             bind_addr,
             tls: HostTlsMaterial::Pem { cert_pem, key_pem },
             leaf_cert_sha256,
+            pairing: None,
         }
+    }
+
+    /// Attaches a [`PairingManager`] to handle `POST /homeroom/pair` requests.
+    #[must_use]
+    pub fn with_pairing(mut self, pairing: PairingManager) -> Self {
+        self.pairing = Some(pairing);
+        self
     }
 }
 
@@ -141,6 +155,69 @@ pub fn generate_host_nonce() -> Result<[u8; 32], HostServerError> {
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|err| HostServerError::Random(err.to_string()))?;
     Ok(nonce)
+}
+
+fn json_pair_response(status: StatusCode, body: &PairDeviceResponse) -> Response {
+    let mut response = Response::new(http_kit::Body::empty());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http_kit::header::CONTENT_TYPE,
+        http_kit::header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(encoded) = http_kit::Body::from_json(body) {
+        *response.body_mut() = encoded;
+    }
+    response
+}
+
+fn handle_pair_request(pairing: Option<&PairingManager>, body: &str) -> Response {
+    let Some(manager) = pairing else {
+        return json_pair_response(
+            StatusCode::FORBIDDEN,
+            &PairDeviceResponse {
+                paired: false,
+                error: Some("Pairing is disabled on this host.".to_owned()),
+            },
+        );
+    };
+    let request: PairDeviceRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return json_pair_response(
+                StatusCode::BAD_REQUEST,
+                &PairDeviceResponse {
+                    paired: false,
+                    error: Some(format!("Invalid pairing request: {err}")),
+                },
+            );
+        }
+    };
+    match manager.redeem(request) {
+        Ok(()) => json_pair_response(
+            StatusCode::OK,
+            &PairDeviceResponse {
+                paired: true,
+                error: None,
+            },
+        ),
+        Err(err) => {
+            let status = match err {
+                PairingError::InvalidKey(_) => StatusCode::BAD_REQUEST,
+                PairingError::StoreFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                PairingError::NotActive
+                | PairingError::Expired
+                | PairingError::LockedOut
+                | PairingError::InvalidCode => StatusCode::FORBIDDEN,
+            };
+            json_pair_response(
+                status,
+                &PairDeviceResponse {
+                    paired: false,
+                    error: Some(err.to_string()),
+                },
+            )
+        }
+    }
 }
 
 /// Live HTTP/3 WebTransport server backed by Skyzen's embedded [`ServerHandle`].
@@ -173,11 +250,17 @@ impl HostWebTransportServer {
         }
         .http3(true);
 
+        let pairing = config.pairing;
         let handle = serve(native_cfg, move |_thread| {
             let sessions_tx = sessions_tx.clone();
+            let pairing = pairing.clone();
             async move {
                 Route::new((
                     "/health".at(|| async { "ok" }),
+                    PAIRING_PATH.on(Method::POST, move |body: String| {
+                        let pairing = pairing.clone();
+                        async move { handle_pair_request(pairing.as_ref(), &body) }
+                    }),
                     WEBTRANSPORT_PATH.on(Method::CONNECT, move |wt: WebTransportUpgrade| {
                         let sessions_tx = sessions_tx.clone();
                         async move {

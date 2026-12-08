@@ -331,11 +331,7 @@ pub fn provision_tls_cert(
         }
     }
     let output = tailscale_command()
-        .arg("cert")
-        .arg("--cert-file")
-        .arg(cert_path)
-        .arg("--key-file")
-        .arg(key_path)
+        .args(["cert", "--cert-file", "-", "--key-file", "-"])
         .arg(dns_name.as_str())
         .output()
         .map_err(|source| TailscaleError::SpawnFailed {
@@ -349,16 +345,102 @@ pub fn provision_tls_cert(
             stderr,
         });
     }
-    let pem = fs::read_to_string(cert_path).map_err(|source| TailscaleError::SpawnFailed {
+    let combined_pem = String::from_utf8(output.stdout)
+        .map_err(|_| TailscaleError::MalformedCertPem("non-UTF-8 output from tailscale cert"))?;
+    let (cert_pem, key_pem) = split_cert_and_key_pem(&combined_pem)?;
+    let leaf_cert_sha256 = leaf_cert_sha256_from_pem(&cert_pem)?;
+    fs::write(cert_path, cert_pem.as_bytes()).map_err(|source| TailscaleError::SpawnFailed {
         path: TAILSCALE_CLI,
         source,
     })?;
-    let leaf_cert_sha256 = leaf_cert_sha256_from_pem(&pem)?;
+    write_private_file(key_path, key_pem.as_bytes()).map_err(|source| {
+        TailscaleError::SpawnFailed {
+            path: TAILSCALE_CLI,
+            source,
+        }
+    })?;
     Ok(TailscaleCert {
         cert_path: cert_path.to_path_buf(),
         key_path: key_path.to_path_buf(),
         leaf_cert_sha256,
     })
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+    }
+}
+
+/// Splits the combined PEM stream emitted by `tailscale cert --cert-file - --key-file -`
+/// into `(certificate_chain_pem, private_key_pem)`.
+///
+/// Using stdout (`-`) works identically with both standalone Tailscale and the
+/// sandboxed Mac App Store build of Tailscale (`io.tailscale.ipn.macos`),
+/// which cannot write directly into another app's `Application Support` folder.
+///
+/// # Errors
+///
+/// Returns [`TailscaleError::MalformedCertPem`] if either the certificate chain
+/// or the private key block is missing.
+pub fn split_cert_and_key_pem(combined: &str) -> Result<(String, String), TailscaleError> {
+    let mut certs = String::new();
+    let mut keys = String::new();
+    let mut current: Option<(&mut String, String)> = None;
+
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some((target, end_marker)) = &mut current {
+            target.push_str(trimmed);
+            target.push('\n');
+            if trimmed == end_marker {
+                current = None;
+            }
+            continue;
+        }
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            certs.push_str(trimmed);
+            certs.push('\n');
+            current = Some((&mut certs, "-----END CERTIFICATE-----".to_owned()));
+        } else if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+            && label.ends_with("PRIVATE KEY")
+        {
+            keys.push_str(trimmed);
+            keys.push('\n');
+            current = Some((&mut keys, format!("-----END {label}-----")));
+        }
+    }
+
+    if current.is_some() {
+        return Err(TailscaleError::MalformedCertPem("truncated PEM block"));
+    }
+    if certs.is_empty() {
+        return Err(TailscaleError::MalformedCertPem(
+            "missing CERTIFICATE block",
+        ));
+    }
+    if keys.is_empty() {
+        return Err(TailscaleError::MalformedCertPem(
+            "missing PRIVATE KEY block",
+        ));
+    }
+    Ok((certs, keys))
 }
 
 /// Extracts the first `CERTIFICATE` block from a PEM chain and returns the
@@ -446,5 +528,26 @@ mod tests {
         assert!(snapshot.mac_peers[0].online);
         assert_eq!(snapshot.mac_peers[1].host_name, "Studio Mac");
         assert!(!snapshot.mac_peers[1].online);
+    }
+
+    #[test]
+    fn splits_combined_cert_and_ec_private_key_pem() {
+        let combined = "\
+-----BEGIN CERTIFICATE-----
+QUFBQQ==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+QkJCQg==
+-----END CERTIFICATE-----
+-----BEGIN EC PRIVATE KEY-----
+S0VZWQ==
+-----END EC PRIVATE KEY-----
+";
+        let (certs, key) = split_cert_and_key_pem(combined).expect("valid combined PEM");
+        assert!(certs.contains("QUFBQQ=="));
+        assert!(certs.contains("QkJCQg=="));
+        assert!(!certs.contains("PRIVATE KEY"));
+        assert!(key.contains("BEGIN EC PRIVATE KEY"));
+        assert!(key.contains("S0VZWQ=="));
     }
 }
