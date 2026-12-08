@@ -1,7 +1,7 @@
 //! Platform clipboard adapter bridging `waterkit-clipboard` with
 //! [`ClipboardSyncEngine`](crate::clipboard::ClipboardSyncEngine).
 //!
-//! Shared by both `homeroom-host` (macOS) and `homeroom-client` (iPadOS) so
+//! Shared by both the macOS host and client roles in `homeroom-app` so
 //! UTI mapping, echo suppression, and lazy payload reading live in one place.
 
 use std::path::PathBuf;

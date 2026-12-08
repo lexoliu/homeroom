@@ -22,12 +22,12 @@ use objc2_foundation::MainThreadMarker;
 use waterkit_automation::{DisplayHost, VirtualDisplay};
 use waterkit_screen::{DisplayStream, PixelBuffer};
 
-use crate::credentials::HostCredentialStore;
-use crate::cursor::MacCursorObserver;
-use crate::input::{DisplayBounds, MacInputInjector};
-use crate::passkey::DEFAULT_RP_ID;
-use crate::transport::{HostWebTransport, HostWebTransportServer, generate_host_nonce};
-use crate::video::{
+use super::credentials::HostCredentialStore;
+use super::cursor::MacCursorObserver;
+use super::input::{DisplayBounds, MacInputInjector};
+use super::passkey::DEFAULT_RP_ID;
+use super::transport::{HostWebTransport, HostWebTransportServer, generate_host_nonce};
+use super::video::{
     HostVideoEncoder, display_mode_to_stream_config, display_mode_to_virtual_config,
     display_mode_to_virtual_mode,
 };

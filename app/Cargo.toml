@@ -1,5 +1,5 @@
 [package]
-name = "homeroom-client"
+name = "homeroom-app"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -28,5 +28,28 @@ waterui = { workspace = true, features = ["gpu", "text-field", "toggle"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zenwave = { workspace = true, features = ["std", "hyper-backend", "rustls-ring", "webtransport"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+dirs.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 zenwave = { workspace = true, features = ["webtransport"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+futures-core.workspace = true
+futures-lite.workspace = true
+getrandom.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+skyzen = { workspace = true, features = ["rt", "webtransport"] }
+waterkit-automation.workspace = true
+waterkit-screen.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+p256.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+time = { version = "0.3", default-features = false, features = ["std"] }

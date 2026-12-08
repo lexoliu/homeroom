@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["host", "client"]
+members = ["app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -183,7 +183,7 @@ waterkit-screen = { version = "0.3", default-features = false, features = ["disp
 waterkit-video-core = { default-features = false , version = "0.3.0" }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDictionary", "NSGeometry", "NSString"] }
 
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
@@ -194,6 +194,7 @@ async-channel = { version = "2.5", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = { version = "1.12", default-features = false, features = ["std"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
+dirs = { version = "7", default-features = false }
 futures-core = { version = "0.3", default-features = false }
 futures-io = { version = "0.3", default-features = false, features = ["std"] }
 futures-lite = { version = "2.6", default-features = false, features = ["std"] }

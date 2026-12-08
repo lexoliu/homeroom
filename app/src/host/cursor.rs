@@ -10,7 +10,7 @@ use homeroom::protocol::{CursorAssetMessage, CursorImageFormat, CursorStateDatag
 use homeroom::session::hash_cursor_asset;
 use thiserror::Error;
 
-use crate::input::DisplayBounds;
+use super::input::DisplayBounds;
 
 /// Errors raised when sampling the host cursor on macOS.
 #[derive(Debug, Error)]

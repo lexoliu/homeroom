@@ -26,11 +26,11 @@ use thiserror::Error;
 use waterui::graphics::input::SurfaceInputEvent;
 use zenwave::webtransport::WebTransportSession;
 
-use crate::cursor::{ClientCursorState, RenderedCursor};
-use crate::input::{ClientInputEncoder, ClientSurfaceAction};
-use crate::passkey::sign_session_challenge;
-use crate::transport::{ClientTransportError, ClientWebTransport};
-use crate::video::{ClientVideoDecoder, ClientVideoOutput, RemoteDesktopSource};
+use super::cursor::{ClientCursorState, RenderedCursor};
+use super::input::{ClientInputEncoder, ClientSurfaceAction};
+use super::passkey::sign_session_challenge;
+use super::transport::{ClientTransportError, ClientWebTransport};
+use super::video::{ClientVideoDecoder, ClientVideoOutput, RemoteDesktopSource};
 
 /// Default client arrival-delay feedback interval (50 ms = 20 Hz GCC loop).
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);

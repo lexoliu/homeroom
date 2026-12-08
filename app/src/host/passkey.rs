@@ -13,7 +13,7 @@ use waterkit_passkey::{
     Challenge, PasskeyClient, PasskeyError, PublicKeyAlgorithm, RelyingParty, UserEntity, UserId,
 };
 
-use crate::credentials::{CredentialStoreError, HostCredentialStore};
+use super::credentials::{CredentialStoreError, HostCredentialStore};
 
 /// Default WebAuthn Relying Party ID hosting `/.well-known/apple-app-site-association`.
 pub const DEFAULT_RP_ID: &str = "homeroom.lightzen.dev";
