@@ -457,6 +457,14 @@ impl ClientController {
         self.refresh_device_reachability();
     }
 
+    fn disconnect_active(&self) {
+        if let ClientScreenState::Connected { handle, .. } = self.screen.snapshot() {
+            handle.disconnect();
+        }
+        self.screen.set(ClientScreenState::Devices);
+        self.refresh_device_reachability();
+    }
+
     fn remove_saved(&self, host_name: &HostName) {
         self.settings.borrow_mut().remove_host(host_name);
         self.persist();
@@ -816,34 +824,14 @@ fn connecting_view(display_name: Str, dns_name: Str, controller: ClientControlle
 }
 
 fn connected_view(
-    display_name: Str,
     hdr_pq: bool,
     handle: ActiveClientHandle,
     source: Rc<RefCell<Option<RemoteDesktopSource>>>,
     controller: ClientController,
-    window_state: Binding<WindowState>,
 ) -> impl View {
-    let disconnect_handle = handle.clone();
-    let resize_controller = controller.clone();
-    let disconnect_controller = controller;
-    let disconnect = move || {
-        disconnect_handle.disconnect();
-        disconnect_controller.screen.set(ClientScreenState::Devices);
-        disconnect_controller.refresh_device_reachability();
-    };
-
-    let toggle_window_state = window_state.clone();
-    let toggle_fullscreen = move || {
-        let next = if toggle_window_state.snapshot() == WindowState::Fullscreen {
-            WindowState::Normal
-        } else {
-            WindowState::Fullscreen
-        };
-        toggle_window_state.set(next);
-    };
-
+    let resize_controller = controller;
     let input_handle = handle;
-    let desktop = source.borrow_mut().take().map_or_else(
+    source.borrow_mut().take().map_or_else(
         || AnyView::new(text("Remote display active.")),
         |video_source| {
             AnyView::new(remote_desktop_view(video_source, hdr_pq, move |ev| {
@@ -861,41 +849,7 @@ fn connected_view(
                 }
             }))
         },
-    );
-
-    let mode_badge = if hdr_pq { "HDR" } else { "SDR" };
-    let show_toolbar = window_state
-        .map(|state| state != WindowState::Fullscreen)
-        .computed();
-
-    NavigationView::new(display_name, desktop)
-        .navigation_subtitle(mode_badge)
-        .navigation_bar_visibility(show_toolbar)
-        .navigation_toolbar(
-            NavigationToolbar::default()
-                .item(NavigationToolbarItem::new(
-                    NavigationToolbarPlacement::Status,
-                    hstack((
-                        status_dot(color_ready()),
-                        text(mode_badge).caption().foreground(color_offline()),
-                    ))
-                    .spacing(6.0),
-                ))
-                .item(NavigationToolbarItem::new(
-                    NavigationToolbarPlacement::TopBarTrailing,
-                    hstack((
-                        button("Full Screen")
-                            .borderless()
-                            .size(ControlSize::Small)
-                            .action(toggle_fullscreen),
-                        button("Disconnect")
-                            .borderless()
-                            .size(ControlSize::Small)
-                            .action(disconnect),
-                    ))
-                    .spacing(8.0),
-                )),
-        )
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1512,10 +1466,13 @@ mod macos_host_ui {
 
 #[preview]
 fn main() -> impl View {
-    root_view(binding(WindowState::Normal))
+    root_view(
+        binding(WindowState::Normal),
+        binding(Str::from("Home Room")),
+    )
 }
 
-fn root_view(window_state: Binding<WindowState>) -> impl View {
+fn root_view(window_state: Binding<WindowState>, window_title: Binding<Str>) -> impl View {
     let settings = load_settings();
     let controller = ClientController::new(settings);
     controller.refresh_device_reachability();
@@ -1538,84 +1495,171 @@ fn root_view(window_state: Binding<WindowState>) -> impl View {
     #[cfg(target_os = "macos")]
     let share_sheet_host = host_controller.clone();
 
-    let content = watch(screen, move |state| match state {
-        ClientScreenState::Devices => {
-            let add_c = controller.clone();
-            let add_button = button("Add Mac")
-                .borderless()
-                .size(ControlSize::Small)
-                .action(move || {
-                    add_c.manual_error.set(None);
-                    add_c.add_sheet_open.set(true);
-                });
+    let is_devices = screen
+        .map(|state| matches!(state, ClientScreenState::Devices))
+        .computed();
+    let is_connected = screen
+        .map(|state| matches!(state, ClientScreenState::Connected { .. }))
+        .computed();
+    let connected_mode = screen
+        .map(|state| match state {
+            ClientScreenState::Connected { hdr_pq: true, .. } => Str::from("HDR"),
+            ClientScreenState::Connected { hdr_pq: false, .. } => Str::from("SDR"),
+            _ => Str::default(),
+        })
+        .computed();
+    let show_toolbar = window_state
+        .zip(&is_connected)
+        .map(|(state, connected)| !(connected && state == WindowState::Fullscreen))
+        .computed();
 
+    let title_sync = window_title.clone();
+    let screen_title = screen
+        .map(|state| match state {
+            ClientScreenState::Devices => Str::from("Home Room"),
+            ClientScreenState::Connecting { display_name, .. }
+            | ClientScreenState::Connected { display_name, .. } => display_name,
+        })
+        .computed();
+
+    let add_c = controller.clone();
+    let add_button = button("Add Mac")
+        .borderless()
+        .size(ControlSize::Small)
+        .action(move || {
+            add_c.manual_error.set(None);
+            add_c.add_sheet_open.set(true);
+        });
+
+    let toggle_window_state = window_state;
+    let toggle_fullscreen = move || {
+        let next = if toggle_window_state.snapshot() == WindowState::Fullscreen {
+            WindowState::Normal
+        } else {
+            WindowState::Fullscreen
+        };
+        toggle_window_state.set(next);
+    };
+
+    let disconnect_controller = controller.clone();
+    let disconnect = move || {
+        disconnect_controller.disconnect_active();
+    };
+
+    #[cfg(target_os = "macos")]
+    let body_host = host_controller.clone();
+    let body_controller = controller;
+    let body = watch(screen, move |state| match state {
+        ClientScreenState::Devices => {
             #[cfg(target_os = "macos")]
-            let footer = AnyView::new(macos_host_ui::setup_callout(host_controller.clone()));
+            let footer = AnyView::new(macos_host_ui::setup_callout(body_host.clone()));
             #[cfg(not(target_os = "macos"))]
             let footer = AnyView::new(());
 
-            let body = VStack::new(
-                HorizontalAlignment::Leading,
-                12.0,
-                (device_list_body(controller.clone()), spacer(), footer),
+            AnyView::new(
+                VStack::new(
+                    HorizontalAlignment::Leading,
+                    12.0,
+                    (device_list_body(body_controller.clone()), spacer(), footer),
+                )
+                .padding(),
             )
-            .padding();
-
-            #[cfg(target_os = "macos")]
-            let nav = NavigationView::new("Home Room", body).navigation_toolbar(
-                NavigationToolbar::default()
-                    .item(NavigationToolbarItem::new(
-                        NavigationToolbarPlacement::Status,
-                        macos_host_ui::this_mac_pill(host_controller.clone()),
-                    ))
-                    .item(NavigationToolbarItem::new(
-                        NavigationToolbarPlacement::PrimaryAction,
-                        add_button,
-                    )),
-            );
-
-            #[cfg(not(target_os = "macos"))]
-            let nav = NavigationView::new("Home Room", body).navigation_toolbar(
-                NavigationToolbar::default().item(NavigationToolbarItem::new(
-                    NavigationToolbarPlacement::PrimaryAction,
-                    add_button,
-                )),
-            );
-
-            AnyView::new(nav)
         }
         ClientScreenState::Connecting {
             display_name,
             dns_name,
             ..
-        } => AnyView::new(
-            NavigationView::new(
-                display_name.clone(),
-                connecting_view(display_name, dns_name.clone(), controller.clone()),
-            )
-            .navigation_subtitle(dns_name),
-        ),
-        ClientScreenState::Connected {
+        } => AnyView::new(connecting_view(
             display_name,
+            dns_name,
+            body_controller.clone(),
+        )),
+        ClientScreenState::Connected {
             hdr_pq,
             handle,
             source,
             ..
         } => AnyView::new(connected_view(
-            display_name,
             hdr_pq,
             handle,
             source,
-            controller.clone(),
-            window_state.clone(),
+            body_controller.clone(),
         )),
     })
-    .sheet(Sheet::new(&add_sheet_binding, move || {
-        add_mac_sheet_view(add_sheet_controller.clone())
-    }))
-    .sheet(Sheet::new(&pair_sheet_binding, move || {
-        pair_device_sheet_view(pair_sheet_controller.clone())
-    }));
+    .on_change(&screen_title, move |next_title: Str| {
+        if title_sync.snapshot() != next_title {
+            title_sync.set(next_title);
+        }
+    });
+
+    let connected_status = NavigationToolbarItem::new(
+        NavigationToolbarPlacement::Status,
+        hstack((
+            status_dot(color_ready()),
+            text(connected_mode).caption().foreground(color_offline()),
+        ))
+        .spacing(6.0),
+    )
+    .visible(is_connected.clone());
+
+    let connected_controls = NavigationToolbarItem::new(
+        NavigationToolbarPlacement::TopBarTrailing,
+        hstack((
+            button("Full Screen")
+                .borderless()
+                .size(ControlSize::Small)
+                .action(toggle_fullscreen),
+            button("Disconnect")
+                .borderless()
+                .size(ControlSize::Small)
+                .action(disconnect),
+        ))
+        .spacing(8.0),
+    )
+    .visible(is_connected);
+
+    let devices_add_item =
+        NavigationToolbarItem::new(NavigationToolbarPlacement::PrimaryAction, add_button)
+            .visible(is_devices.clone());
+
+    #[cfg(target_os = "macos")]
+    let toolbar = NavigationToolbar::default()
+        .item(
+            NavigationToolbarItem::new(
+                NavigationToolbarPlacement::Status,
+                macos_host_ui::this_mac_pill(host_controller),
+            )
+            .visible(is_devices),
+        )
+        .item(connected_status)
+        .item(devices_add_item)
+        .item(connected_controls);
+
+    #[cfg(not(target_os = "macos"))]
+    let toolbar = NavigationToolbar::default()
+        .item(connected_status)
+        .item(devices_add_item)
+        .item(connected_controls);
+
+    // On macOS, leave the NavigationView title empty so the reactive Window title
+    // owns NSWindow.title without a single-shot NavigationView title overwriting it.
+    #[cfg(target_os = "macos")]
+    let nav = NavigationView::new("", body)
+        .navigation_bar_visibility(show_toolbar)
+        .navigation_toolbar(toolbar);
+
+    #[cfg(not(target_os = "macos"))]
+    let nav = NavigationView::new(text(window_title), body)
+        .navigation_bar_visibility(show_toolbar)
+        .navigation_toolbar(toolbar);
+
+    let content = nav
+        .sheet(Sheet::new(&add_sheet_binding, move || {
+            add_mac_sheet_view(add_sheet_controller.clone())
+        }))
+        .sheet(Sheet::new(&pair_sheet_binding, move || {
+            pair_device_sheet_view(pair_sheet_controller.clone())
+        }));
 
     #[cfg(target_os = "macos")]
     let content = content.sheet(Sheet::new(&share_sheet_binding, move || {
@@ -1628,9 +1672,13 @@ fn root_view(window_state: Binding<WindowState>) -> impl View {
 /// WaterUI entry point: unified Home Room window.
 pub fn app(env: Environment) -> App<impl Windows> {
     let window_state = binding(WindowState::Normal);
+    let window_title = binding(Str::from("Home Room"));
     let content_window_state = window_state.clone();
+    let content_window_title = window_title.clone();
     App::new(env).window(
-        Window::new("Home Room", move || root_view(content_window_state.clone()))
-            .state(&window_state),
+        Window::new(text(window_title), move || {
+            root_view(content_window_state.clone(), content_window_title.clone())
+        })
+        .state(&window_state),
     )
 }

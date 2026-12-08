@@ -439,34 +439,76 @@ enum PipelineEvent {
     Failed(String),
 }
 
-/// Accepts incoming Skyzen WebTransport sessions and serves one authenticated
-/// remote desktop session at a time until `stop_rx` fires.
+/// Accepts incoming Skyzen WebTransport sessions concurrently so a newly
+/// authenticated client immediately takes over from a stale or half-open
+/// previous session without waiting for QUIC idle timeout.
 pub async fn run_accept_loop(
     server: HostWebTransportServer,
     display_tx: Sender<MainThreadDisplayCommand>,
     stop_rx: Receiver<()>,
 ) {
+    let (auth_tx, auth_rx) = bounded::<(HostSession<HostWebTransport>, DisplayMode, u64)>(4);
+    let mut active_session: Option<(Sender<()>, Receiver<()>)> = None;
+
     loop {
         let stop_fut = stop_rx.recv().fuse();
         let accept_fut = server.accept_transport().fuse();
-        futures_util::pin_mut!(stop_fut, accept_fut);
+        let auth_fut = auth_rx.recv().fuse();
+        futures_util::pin_mut!(stop_fut, accept_fut, auth_fut);
 
-        let transport = futures_util::select! {
+        futures_util::select! {
             _ = stop_fut => break,
             res = accept_fut => match res {
-                Ok(transport) => transport,
+                Ok(transport) => {
+                    let leaf_sha256 = server.leaf_cert_sha256();
+                    let tx = auth_tx.clone();
+                    waterui::task::spawn(async move {
+                        if let Some(authed) = authenticate_session(transport, leaf_sha256).await {
+                            let _ = tx.send(authed).await;
+                        }
+                    })
+                    .detach();
+                }
                 Err(err) => {
                     tracing::debug!(%err, "WebTransport accept loop ending");
                     break;
                 }
             },
-        };
-
-        let leaf_sha256 = server.leaf_cert_sha256();
-        serve_one_session(transport, leaf_sha256, &display_tx, &stop_rx).await;
-        let _ = display_tx.send(MainThreadDisplayCommand::Stop).await;
+            res = auth_fut => {
+                let Ok((host, active_display, initial_bitrate)) = res else {
+                    break;
+                };
+                if let Some((preempt_tx, done_rx)) = active_session.take() {
+                    let _ = preempt_tx.try_send(());
+                    let _ = done_rx.recv().await;
+                }
+                let (preempt_tx, preempt_rx) = bounded::<()>(1);
+                let (done_tx, done_rx) = bounded::<()>(1);
+                let session_display_tx = display_tx.clone();
+                let session_stop_rx = stop_rx.clone();
+                waterui::task::spawn(async move {
+                    stream_authenticated_session(
+                        host,
+                        active_display,
+                        initial_bitrate,
+                        &session_display_tx,
+                        &session_stop_rx,
+                        &preempt_rx,
+                    )
+                    .await;
+                    let _ = session_display_tx.send(MainThreadDisplayCommand::Stop).await;
+                    let _ = done_tx.try_send(());
+                })
+                .detach();
+                active_session = Some((preempt_tx, done_rx));
+            }
+        }
     }
 
+    if let Some((preempt_tx, done_rx)) = active_session.take() {
+        let _ = preempt_tx.try_send(());
+        let _ = done_rx.recv().await;
+    }
     let _ = display_tx.send(MainThreadDisplayCommand::Stop).await;
     let shutdown = server.shutdown().await;
     tracing::info!(
@@ -475,18 +517,16 @@ pub async fn run_accept_loop(
     );
 }
 
-async fn serve_one_session(
+async fn authenticate_session(
     transport: HostWebTransport,
     leaf_cert_sha256: [u8; 32],
-    display_tx: &Sender<MainThreadDisplayCommand>,
-    stop_rx: &Receiver<()>,
-) {
+) -> Option<(HostSession<HostWebTransport>, DisplayMode, u64)> {
     let store_path = match HostCredentialStore::default_path() {
         Ok(path) => path,
         Err(err) => {
             tracing::error!(%err, "unable to resolve host Passkey store path");
             transport.close(1011, "credential store unavailable");
-            return;
+            return None;
         }
     };
     let mut store = match HostCredentialStore::load(&store_path) {
@@ -494,7 +534,7 @@ async fn serve_one_session(
         Err(err) => {
             tracing::error!(%err, "unable to load host Passkey store");
             transport.close(1011, "credential store unreadable");
-            return;
+            return None;
         }
     };
     let host_nonce = match generate_host_nonce() {
@@ -502,7 +542,7 @@ async fn serve_one_session(
         Err(err) => {
             tracing::error!(%err, "failed to generate session nonce");
             transport.close(1011, "rng unavailable");
-            return;
+            return None;
         }
     };
 
@@ -525,7 +565,7 @@ async fn serve_one_session(
         Ok(session) => session,
         Err(err) => {
             tracing::error!(%err, "failed to initialize HostSession");
-            return;
+            return None;
         }
     };
 
@@ -534,13 +574,24 @@ async fn serve_one_session(
         Err(err) => {
             tracing::warn!(%err, "client Passkey handshake failed");
             host.transport_mut().close(1008, "authentication failed");
-            return;
+            return None;
         }
     };
     if let Err(err) = store.save(&store_path) {
         tracing::error!(%err, "failed to persist updated Passkey sign_count");
     }
 
+    Some((host, active_display, initial_bitrate))
+}
+
+async fn stream_authenticated_session(
+    mut host: HostSession<HostWebTransport>,
+    active_display: DisplayMode,
+    initial_bitrate: u64,
+    display_tx: &Sender<MainThreadDisplayCommand>,
+    stop_rx: &Receiver<()>,
+    preempt_rx: &Receiver<()>,
+) {
     let (start_reply_tx, start_reply_rx) = bounded(1);
     if display_tx
         .send(MainThreadDisplayCommand::Start {
@@ -610,14 +661,23 @@ async fn serve_one_session(
 
     loop {
         let stop_fut = stop_rx.recv().fuse();
+        let preempt_fut = preempt_rx.recv().fuse();
         let dgram_fut = dgram_rx.recv().fuse();
         let ctrl_fut = ctrl_rx.recv().fuse();
         let ev_fut = ev_rx.recv().fuse();
         let cursor_fut = cursor_rx.recv().fuse();
-        futures_util::pin_mut!(stop_fut, dgram_fut, ctrl_fut, ev_fut, cursor_fut);
+        futures_util::pin_mut!(
+            stop_fut,
+            preempt_fut,
+            dgram_fut,
+            ctrl_fut,
+            ev_fut,
+            cursor_fut
+        );
 
         futures_util::select! {
             _ = stop_fut => break,
+            _ = preempt_fut => break,
             res = dgram_fut => {
                 let Ok(bytes) = res else {
                     break;
