@@ -17,7 +17,7 @@ use waterkit_codec::{
 };
 use waterui::graphics::gpu::RetiredOutput;
 use waterui::graphics::gpu::interop::{ExternalFrame, FrameColor, InvalidFrame};
-use waterui::graphics::input::SurfaceInputEvent;
+use waterui::graphics::input::{SurfaceInputEvent, SurfaceInputHandling};
 use waterui::graphics::{ExternalFrameSource, ExternalFrameView, FrameOutput};
 
 /// Errors raised while decoding or presenting remote video frames on the client.
@@ -305,11 +305,14 @@ impl ExternalFrameSource for RemoteDesktopSource {
 /// Builds the interactive WaterUI remote-desktop view backed by `source` and
 /// routed into `on_input`.
 #[must_use]
-pub fn remote_desktop_view(
+pub fn remote_desktop_view<R>(
     source: RemoteDesktopSource,
     hdr_pq: bool,
-    on_input: impl Fn(&SurfaceInputEvent) + 'static,
-) -> ExternalFrameView {
+    on_input: impl Fn(&SurfaceInputEvent) -> R + 'static,
+) -> ExternalFrameView
+where
+    R: Into<SurfaceInputHandling>,
+{
     let view = ExternalFrameView::new(source).on_input(on_input);
     if hdr_pq {
         view.prefer_hdr_surface()
