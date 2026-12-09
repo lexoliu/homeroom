@@ -6,7 +6,7 @@ use homeroom::protocol::{
 };
 use waterui::graphics::input::{
     Code, GesturePhase as UiGesturePhase, Modifiers, Point, ScrollPhase, ScrollUnit, Size,
-    SurfaceInputEvent, SurfacePointerButton,
+    SurfaceInputEvent, SurfaceInputHandling, SurfacePointerButton,
 };
 
 /// Pixel equivalent of one discrete mouse-wheel line notch (standard macOS/W3C
@@ -26,6 +26,31 @@ pub enum ClientSurfaceAction {
     PasteText(String),
 }
 
+/// Result of handling one [`SurfaceInputEvent`] on the remote-desktop view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientSurfaceOutcome {
+    /// Outbound wire or viewport action to perform.
+    pub action: ClientSurfaceAction,
+    /// Whether the remote-desktop surface claims the event over host app shortcuts.
+    pub handling: SurfaceInputHandling,
+}
+
+impl ClientSurfaceOutcome {
+    const fn ignored(action: ClientSurfaceAction) -> Self {
+        Self {
+            action,
+            handling: SurfaceInputHandling::Ignored,
+        }
+    }
+
+    const fn handled(action: ClientSurfaceAction) -> Self {
+        Self {
+            action,
+            handling: SurfaceInputHandling::Handled,
+        }
+    }
+}
+
 /// Maps WaterUI surface input events onto the host display coordinate space and
 /// maintains [`InputSenderState`] for 0-RTT loss recovery.
 #[derive(Debug)]
@@ -35,6 +60,11 @@ pub struct ClientInputEncoder {
     surface_scale: f32,
     host_display: DisplayMode,
     last_pointer_px: Option<(f32, f32)>,
+    /// Non-modifier HID keys pressed while `Meta` (Command) was held.
+    ///
+    /// macOS AppKit withholds `keyUp:` for keys released while Command is down,
+    /// so we synthesize their release when `Meta` clears or focus leaves.
+    meta_pressed_keys: Vec<u16>,
 }
 
 impl ClientInputEncoder {
@@ -51,6 +81,7 @@ impl ClientInputEncoder {
             surface_scale: scale,
             host_display,
             last_pointer_px: None,
+            meta_pressed_keys: Vec::new(),
         }
     }
 
@@ -60,7 +91,7 @@ impl ClientInputEncoder {
     }
 
     /// Translates a [`SurfaceInputEvent`] from the remote-desktop view.
-    pub fn handle_event(&mut self, event: &SurfaceInputEvent) -> ClientSurfaceAction {
+    pub fn handle_event(&mut self, event: &SurfaceInputEvent) -> ClientSurfaceOutcome {
         match event {
             SurfaceInputEvent::Resize { size, scale } => {
                 self.surface_size = *size;
@@ -68,7 +99,7 @@ impl ClientInputEncoder {
                 let px_w = round_even_positive_u32(size.width * f64::from(self.surface_scale));
                 let px_h = round_even_positive_u32(size.height * f64::from(self.surface_scale));
                 if px_w == 0 || px_h == 0 {
-                    return ClientSurfaceAction::None;
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::None);
                 }
                 let updated = DisplayMode {
                     pixel_width: px_w,
@@ -84,10 +115,10 @@ impl ClientInputEncoder {
                 let scale_changed =
                     (updated.scale_factor - self.host_display.scale_factor).abs() > 0.01;
                 if width_delta <= 4 && height_delta <= 4 && !scale_changed {
-                    return ClientSurfaceAction::None;
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::None);
                 }
                 self.host_display = updated;
-                ClientSurfaceAction::UpdateDisplayMode(updated)
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::UpdateDisplayMode(updated))
             }
             SurfaceInputEvent::PointerMove { position } => {
                 let pos = self.map_point(*position);
@@ -96,7 +127,9 @@ impl ClientInputEncoder {
                         .add_relative_motion(pos.0 - prev.0, pos.1 - prev.1);
                 }
                 self.last_pointer_px = Some(pos);
-                ClientSurfaceAction::SendInput(self.sender.build_datagram(Some(pos)))
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::SendInput(
+                    self.sender.build_datagram(Some(pos)),
+                ))
             }
             SurfaceInputEvent::PointerButton {
                 pressed,
@@ -110,7 +143,9 @@ impl ClientInputEncoder {
                     button: map_pointer_button(*button),
                     pressed: *pressed,
                 });
-                ClientSurfaceAction::SendInput(self.sender.build_datagram(Some(pos)))
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::SendInput(
+                    self.sender.build_datagram(Some(pos)),
+                ))
             }
             SurfaceInputEvent::Scroll {
                 position,
@@ -136,7 +171,9 @@ impl ClientInputEncoder {
                     dy,
                     phase: map_scroll_phase(*phase),
                 });
-                ClientSurfaceAction::SendInput(self.sender.build_datagram(Some(pos)))
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::SendInput(
+                    self.sender.build_datagram(Some(pos)),
+                ))
             }
             SurfaceInputEvent::Key {
                 pressed,
@@ -144,26 +181,73 @@ impl ClientInputEncoder {
                 modifiers,
                 ..
             } => {
+                if is_local_window_shortcut(*code, *modifiers) {
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::None);
+                }
                 let Some(hid_usage) = w3c_code_to_hid_usage(*code) else {
-                    return ClientSurfaceAction::None;
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::None);
                 };
+                let wire_modifiers = map_modifiers(*modifiers);
+                if *pressed {
+                    if modifiers.contains(Modifiers::META)
+                        && !is_meta_modifier_key(*code)
+                        && !self.meta_pressed_keys.contains(&hid_usage)
+                    {
+                        self.meta_pressed_keys.push(hid_usage);
+                    }
+                } else if is_meta_modifier_key(*code) && !modifiers.contains(Modifiers::META) {
+                    self.release_meta_chord_keys(wire_modifiers);
+                } else {
+                    self.meta_pressed_keys.retain(|&usage| usage != hid_usage);
+                }
                 self.sender.push_event(InputEvent::Key {
                     hid_usage,
                     pressed: *pressed,
-                    modifiers: map_modifiers(*modifiers),
+                    modifiers: wire_modifiers,
                 });
-                ClientSurfaceAction::SendInput(self.sender.build_datagram(self.last_pointer_px))
+                ClientSurfaceOutcome::handled(ClientSurfaceAction::SendInput(
+                    self.sender.build_datagram(self.last_pointer_px),
+                ))
             }
-            SurfaceInputEvent::Paste(text) => {
-                ClientSurfaceAction::PasteText(text.as_str().to_owned())
+            SurfaceInputEvent::Modifiers(modifiers) => {
+                if !modifiers.contains(Modifiers::META) && !self.meta_pressed_keys.is_empty() {
+                    self.release_meta_chord_keys(map_modifiers(*modifiers));
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::SendInput(
+                        self.sender.build_datagram(self.last_pointer_px),
+                    ));
+                }
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::None)
             }
-            SurfaceInputEvent::Focus(_)
-            | SurfaceInputEvent::Modifiers(_)
+            SurfaceInputEvent::Focus(false) => {
+                if !self.meta_pressed_keys.is_empty() {
+                    self.release_meta_chord_keys(0);
+                    return ClientSurfaceOutcome::ignored(ClientSurfaceAction::SendInput(
+                        self.sender.build_datagram(self.last_pointer_px),
+                    ));
+                }
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::None)
+            }
+            SurfaceInputEvent::Paste(text) => ClientSurfaceOutcome::ignored(
+                ClientSurfaceAction::PasteText(text.as_str().to_owned()),
+            ),
+            SurfaceInputEvent::Focus(true)
             | SurfaceInputEvent::TextInput(_)
             | SurfaceInputEvent::CompositionStart
             | SurfaceInputEvent::CompositionUpdate { .. }
             | SurfaceInputEvent::CompositionCommit(_)
-            | SurfaceInputEvent::CompositionCancel => ClientSurfaceAction::None,
+            | SurfaceInputEvent::CompositionCancel => {
+                ClientSurfaceOutcome::ignored(ClientSurfaceAction::None)
+            }
+        }
+    }
+
+    fn release_meta_chord_keys(&mut self, modifiers: u8) {
+        for hid_usage in self.meta_pressed_keys.drain(..) {
+            self.sender.push_event(InputEvent::Key {
+                hid_usage,
+                pressed: false,
+                modifiers,
+            });
         }
     }
 
@@ -183,6 +267,20 @@ impl ClientInputEncoder {
         #[allow(clippy::cast_possible_truncation)]
         ((norm_x * host_w) as f32, (norm_y * host_h) as f32)
     }
+}
+
+fn is_local_window_shortcut(code: Code, modifiers: Modifiers) -> bool {
+    // Keep macOS's standard fullscreen toggle (`Ctrl+Cmd+F`) local so the user
+    // can enter or exit fullscreen even while the remote desktop is focused.
+    code == Code::KeyF
+        && modifiers.contains(Modifiers::META)
+        && modifiers.contains(Modifiers::CONTROL)
+        && !modifiers.contains(Modifiers::ALT)
+        && !modifiers.contains(Modifiers::SHIFT)
+}
+
+const fn is_meta_modifier_key(code: Code) -> bool {
+    matches!(code, Code::MetaLeft | Code::MetaRight)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -338,7 +436,7 @@ mod tests {
     use core::num::NonZeroU32;
 
     use homeroom::protocol::InputDeduplicator;
-    use waterui::graphics::input::Key;
+    use waterui::graphics::input::{Key, NamedKey};
 
     use super::*;
 
@@ -359,18 +457,21 @@ mod tests {
 
         // Resize viewport to match 13" iPad Pro logical points at 2x scale.
         assert_eq!(
-            encoder.handle_event(&SurfaceInputEvent::Resize {
-                size: Size::new(1376.0, 1032.0),
-                scale: 2.0,
-            }),
+            encoder
+                .handle_event(&SurfaceInputEvent::Resize {
+                    size: Size::new(1376.0, 1032.0),
+                    scale: 2.0,
+                })
+                .action,
             ClientSurfaceAction::None
         );
 
         // Move pointer to center (688, 516 pt -> 1376, 1032 px).
-        let ClientSurfaceAction::SendInput(d1) =
-            encoder.handle_event(&SurfaceInputEvent::PointerMove {
+        let ClientSurfaceAction::SendInput(d1) = encoder
+            .handle_event(&SurfaceInputEvent::PointerMove {
                 position: Point::new(688.0, 516.0),
             })
+            .action
         else {
             panic!("expected SendInput");
         };
@@ -378,27 +479,28 @@ mod tests {
         let _ = dedup.ingest(&d1).expect("first datagram accepted");
 
         // Drop the primary click datagram on the wire, then deliver a key press datagram.
-        let ClientSurfaceAction::SendInput(dropped_click) =
-            encoder.handle_event(&SurfaceInputEvent::PointerButton {
+        let ClientSurfaceAction::SendInput(dropped_click) = encoder
+            .handle_event(&SurfaceInputEvent::PointerButton {
                 pressed: true,
                 button: SurfacePointerButton::Primary,
                 position: Point::new(688.0, 516.0),
                 click_count: NonZeroU32::new(1).expect("non-zero"),
             })
+            .action
         else {
             panic!("expected click SendInput");
         };
         assert_eq!(dropped_click.recent_events.len(), 1);
 
-        let ClientSurfaceAction::SendInput(key_pkt) =
-            encoder.handle_event(&SurfaceInputEvent::Key {
-                pressed: true,
-                key: Key::Character("c".into()),
-                code: Code::KeyC,
-                modifiers: Modifiers::META,
-                repeat: false,
-            })
-        else {
+        let key_outcome = encoder.handle_event(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("c".into()),
+            code: Code::KeyC,
+            modifiers: Modifiers::META,
+            repeat: false,
+        });
+        assert_eq!(key_outcome.handling, SurfaceInputHandling::Handled);
+        let ClientSurfaceAction::SendInput(key_pkt) = key_outcome.action else {
             panic!("expected key SendInput");
         };
         // Host deduplicator recovers both the dropped click and the Cmd+C key press in 0 RTT.
@@ -425,12 +527,13 @@ mod tests {
     #[test]
     fn emits_display_mode_update_on_viewport_resize() {
         let mut encoder = ClientInputEncoder::new(test_display());
-        let action = encoder.handle_event(&SurfaceInputEvent::Resize {
+        let outcome = encoder.handle_event(&SurfaceInputEvent::Resize {
             size: Size::new(1032.0, 1376.0),
             scale: 2.0,
         });
+        assert_eq!(outcome.handling, SurfaceInputHandling::Ignored);
         assert_eq!(
-            action,
+            outcome.action,
             ClientSurfaceAction::UpdateDisplayMode(DisplayMode {
                 pixel_width: 2064,
                 pixel_height: 2752,
@@ -438,6 +541,75 @@ mod tests {
                 refresh_hz: 60,
                 hdr_pq: true,
             })
+        );
+    }
+
+    #[test]
+    fn claims_remote_command_shortcuts_keeps_fullscreen_local_and_releases_meta_chords() {
+        let mut encoder = ClientInputEncoder::new(test_display());
+        let mut dedup = InputDeduplicator::new();
+
+        // Ctrl+Cmd+F stays local so macOS toggles Home Room fullscreen.
+        let fullscreen = encoder.handle_event(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("f".into()),
+            code: Code::KeyF,
+            modifiers: Modifiers::META | Modifiers::CONTROL,
+            repeat: false,
+        });
+        assert_eq!(fullscreen.handling, SurfaceInputHandling::Ignored);
+        assert_eq!(fullscreen.action, ClientSurfaceAction::None);
+
+        // Cmd+W is claimed by the remote desktop view and forwarded to the host.
+        let cmd_w = encoder.handle_event(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("w".into()),
+            code: Code::KeyW,
+            modifiers: Modifiers::META,
+            repeat: false,
+        });
+        assert_eq!(cmd_w.handling, SurfaceInputHandling::Handled);
+        let ClientSurfaceAction::SendInput(cmd_w_pkt) = cmd_w.action else {
+            panic!("expected Cmd+W SendInput");
+        };
+        let applied = dedup.ingest(&cmd_w_pkt).expect("Cmd+W datagram accepted");
+        assert_eq!(
+            applied.new_events,
+            vec![InputEvent::Key {
+                hid_usage: 0x1A,
+                pressed: true,
+                modifiers: 1 << 3,
+            }]
+        );
+
+        // Releasing Command synthesizes a release for KeyW before releasing MetaLeft.
+        let release_meta = encoder.handle_event(&SurfaceInputEvent::Key {
+            pressed: false,
+            key: Key::Named(NamedKey::Meta),
+            code: Code::MetaLeft,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        });
+        let ClientSurfaceAction::SendInput(release_pkt) = release_meta.action else {
+            panic!("expected MetaLeft release SendInput");
+        };
+        let applied = dedup
+            .ingest(&release_pkt)
+            .expect("MetaLeft release accepted");
+        assert_eq!(
+            applied.new_events,
+            vec![
+                InputEvent::Key {
+                    hid_usage: 0x1A,
+                    pressed: false,
+                    modifiers: 0,
+                },
+                InputEvent::Key {
+                    hid_usage: 0xE3,
+                    pressed: false,
+                    modifiers: 0,
+                },
+            ]
         );
     }
 }

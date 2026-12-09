@@ -835,7 +835,8 @@ fn connected_view(
         || AnyView::new(text("Remote display active.")),
         |video_source| {
             AnyView::new(remote_desktop_view(video_source, hdr_pq, move |ev| {
-                if let Some(updated) = input_handle.handle_surface_input(ev) {
+                let (updated, handling) = input_handle.handle_surface_input(ev);
+                if let Some(updated) = updated {
                     let saved = SavedDisplay {
                         pixel_width: updated.pixel_width,
                         pixel_height: updated.pixel_height,
@@ -847,6 +848,7 @@ fn connected_view(
                         resize_controller.persist();
                     }
                 }
+                handling
             }))
         },
     )

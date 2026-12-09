@@ -24,7 +24,7 @@ use homeroom::session::{
 };
 use homeroom::wire_stream::{read_framed, read_stream_kind, write_framed};
 use thiserror::Error;
-use waterui::graphics::input::SurfaceInputEvent;
+use waterui::graphics::input::{SurfaceInputEvent, SurfaceInputHandling};
 use zenwave::webtransport::WebTransportSession;
 
 use super::cursor::{ClientCursorState, RenderedCursor};
@@ -114,11 +114,15 @@ pub struct ActiveClientHandle {
 impl ActiveClientHandle {
     /// Translates a WaterUI [`SurfaceInputEvent`] and enqueues any resulting
     /// wire datagram or debounced display-mode update without blocking the UI
-    /// thread. Returns `Some(DisplayMode)` when the viewport size changed so
-    /// the UI can persist the preferred display dimensions.
-    pub fn handle_surface_input(&self, event: &SurfaceInputEvent) -> Option<DisplayMode> {
-        let action = self.encoder.borrow_mut().handle_event(event);
-        match action {
+    /// thread. Returns `(updated_display_mode, handling)` where `handling`
+    /// indicates whether the remote-desktop surface claimed the event over
+    /// host application shortcuts.
+    pub fn handle_surface_input(
+        &self,
+        event: &SurfaceInputEvent,
+    ) -> (Option<DisplayMode>, SurfaceInputHandling) {
+        let outcome = self.encoder.borrow_mut().handle_event(event);
+        let updated = match outcome.action {
             ClientSurfaceAction::None => None,
             ClientSurfaceAction::SendInput(pkt) => {
                 let _ = self.input_tx.try_send(pkt);
@@ -140,7 +144,8 @@ impl ActiveClientHandle {
                 tracing::debug!(bytes = text.len(), "surface paste event received");
                 None
             }
-        }
+        };
+        (updated, outcome.handling)
     }
 
     /// Gracefully closes the active WebTransport session.

@@ -98,9 +98,10 @@ fn display_bounds(display: &VirtualDisplay, mode: DisplayMode) -> DisplayBounds 
 /// logical point size and backing pixel size when macOS's `CGVirtualDisplay`
 /// defaulted to a 2x-larger scaled HiDPI mode (which makes UI half-size).
 fn select_matching_display_mode(display_id: u32, mode: DisplayMode) {
+    use objc2_core_foundation::{CFBoolean, CFDictionary};
     use objc2_core_graphics::{
         CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayMode,
-        CGDisplaySetDisplayMode, CGError,
+        CGDisplaySetDisplayMode, CGError, kCGDisplayShowDuplicateLowResolutionModes,
     };
 
     let scale = if mode.scale_factor >= 1.5 {
@@ -122,8 +123,15 @@ fn select_matching_display_mode(display_id: u32, mode: DisplayMode) {
         return;
     }
 
-    // SAFETY: `options` is `None`; CoreGraphics returns a CFArray of `CGDisplayMode` objects.
-    let Some(modes) = (unsafe { CGDisplayCopyAllDisplayModes(display_id, None) }) else {
+    // CoreGraphics hides HiDPI / duplicate-resolution modes unless
+    // `kCGDisplayShowDuplicateLowResolutionModes` is explicitly enabled.
+    // SAFETY: `kCGDisplayShowDuplicateLowResolutionModes` is an immutable system CFString.
+    let dup_key = unsafe { kCGDisplayShowDuplicateLowResolutionModes };
+    let options = CFDictionary::from_slices(&[dup_key], &[CFBoolean::new(true)]);
+    // SAFETY: `options` is a valid CFDictionary; CoreGraphics returns a CFArray of `CGDisplayMode`s.
+    let Some(modes) =
+        (unsafe { CGDisplayCopyAllDisplayModes(display_id, Some(options.as_opaque())) })
+    else {
         return;
     };
     let count = modes.count();
@@ -162,6 +170,16 @@ fn select_matching_display_mode(display_id: u32, mode: DisplayMode) {
                 "failed to select exact HiDPI display mode"
             );
         }
+    } else {
+        tracing::warn!(
+            display_id,
+            target_w_pt,
+            target_h_pt,
+            target_w_px,
+            target_h_px,
+            mode_count = count,
+            "no exact HiDPI CGDisplayMode matched requested display geometry"
+        );
     }
 }
 
